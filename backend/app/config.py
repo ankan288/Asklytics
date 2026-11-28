@@ -11,15 +11,18 @@ class Settings(BaseSettings):
     # CORS - Updated for Render deployment
     cors_origin: str = "http://localhost:3000"  # Will be overridden in production
 
-    # Database
-    db_path: str = "./sample.db"  # Keep for local development
+    # Analytics Database (Holds ONLY analytics data e.g. amazon_sales, never auth credentials)
+    db_path: str = "./sample.db"
     sample_csv_path: str = ""
     postgres_url: Optional[str] = None  # Required for production: postgresql://user:pass@host:5432/dbname
+
+    # Authentication & Identity Database (Physically separated from analytics queries)
+    auth_db_path: str = "./auth.db"
 
     # Production database flag
     use_postgres: bool = False  # Set to True in production
 
-    # Supabase Authentication
+    # Supabase Authentication (optional external identity provider)
     supabase_url: str = ""
     supabase_key: str = ""  # Service role key for backend
     supabase_jwt_secret: str = "asklytics-dev-jwt-secret-key-32chars-min"

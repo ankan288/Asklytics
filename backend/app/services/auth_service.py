@@ -180,10 +180,10 @@ class AuthService:
                 algorithms=[settings.jwt_algorithm]
             )
 
-            # Verify token type (Supabase JWTs do not have a 'type' claim)
+            # Strict token type enforcement (blocks refresh tokens from being used as access tokens)
             token_type_from_payload = payload.get("type")
-            if token_type_from_payload and token_type_from_payload != token_type:
-                logger.warning(f"Invalid token type: expected {token_type}, got {token_type_from_payload}")
+            if token_type and token_type_from_payload != token_type:
+                logger.warning(f"Security Alert: Invalid token type: expected '{token_type}', got '{token_type_from_payload}'")
                 return None
 
             user_id = payload.get("sub")

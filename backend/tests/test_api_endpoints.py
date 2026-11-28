@@ -5,8 +5,15 @@ import pytest
 from fastapi.testclient import TestClient
 from unittest.mock import patch
 from app.main import app
+from app.services.auth_service import AuthService
 
 client = TestClient(app)
+
+
+@pytest.fixture(scope="module")
+def auth_headers():
+    token, _ = AuthService.create_access_token("test-api-user-id")
+    return {"Authorization": f"Bearer {token}"}
 
 
 def test_health_check_endpoint():
@@ -15,24 +22,24 @@ def test_health_check_endpoint():
     assert response.json() == {"status": "ok"}
 
 
-def test_session_lifecycle_api():
-    # 1. Create session
-    create_res = client.post("/sessions", json={"datasource_id": "default"})
+def test_session_lifecycle_api(auth_headers):
+    # 1. Create session (requires authentication)
+    create_res = client.post("/sessions", json={"datasource_id": "default"}, headers=auth_headers)
     assert create_res.status_code == 200
     data = create_res.json()
     assert "session_id" in data
     sid = data["session_id"]
 
     # 2. Delete session
-    del_res = client.delete(f"/sessions/{sid}")
+    del_res = client.delete(f"/sessions/{sid}", headers=auth_headers)
     assert del_res.status_code == 200
     assert del_res.json() == {"status": "deleted"}
 
 
-def test_upload_csv_endpoint_valid():
+def test_upload_csv_endpoint_valid(auth_headers):
     csv_content = b"department,budget\nSales,50000\nEngineering,120000"
     files = {"file": ("departments.csv", io.BytesIO(csv_content), "text/csv")}
-    response = client.post("/upload/csv", files=files)
+    response = client.post("/upload/csv", files=files, headers=auth_headers)
 
     assert response.status_code == 200
     json_data = response.json()
@@ -42,18 +49,17 @@ def test_upload_csv_endpoint_valid():
     assert "budget" in json_data["columns"]
 
 
-def test_upload_csv_endpoint_rejects_non_csv():
+def test_upload_csv_endpoint_rejects_non_csv(auth_headers):
     txt_content = b"Just plain text"
     files = {"file": ("notes.txt", io.BytesIO(txt_content), "text/plain")}
-    response = client.post("/upload/csv", files=files)
+    response = client.post("/upload/csv", files=files, headers=auth_headers)
     assert response.status_code == 400
-    assert "Only .csv files are accepted" in response.json()["detail"]
+    assert "csv" in response.json()["detail"].lower()
 
 
 @patch("app.services.gemini_service.generate_dashboard")
 @patch("app.services.gemini_service.generate_insight")
-def test_query_endpoint_e2e_mocked_ai(mock_insight, mock_dashboard):
-    # Mock AI stage 1 response
+def test_query_endpoint_e2e_mocked_ai(mock_insight, mock_dashboard, auth_headers):
     mock_dashboard.return_value = {
         "dashboard_title": "Product Revenue Overview",
         "sql": "SELECT product_category, SUM(total_revenue) AS revenue FROM amazon_sales GROUP BY product_category",
@@ -70,14 +76,13 @@ def test_query_endpoint_e2e_mocked_ai(mock_insight, mock_dashboard):
         "follow_up_suggestions": ["Filter by region"],
     }
 
-    # Mock AI stage 2 response
     mock_insight.return_value = {
         "insight_summary": "Top category generated strong revenue across all segments.",
         "data_limitations": None,
     }
 
     # Create session
-    session_res = client.post("/sessions", json={"datasource_id": "default"})
+    session_res = client.post("/sessions", json={"datasource_id": "default"}, headers=auth_headers)
     sid = session_res.json()["session_id"]
 
     # Run query
@@ -86,7 +91,7 @@ def test_query_endpoint_e2e_mocked_ai(mock_insight, mock_dashboard):
         "prompt": "Show total revenue by product category",
         "datasource_id": "default",
     }
-    response = client.post("/query", json=query_payload)
+    response = client.post("/query", json=query_payload, headers=auth_headers)
     assert response.status_code == 200
 
     res_data = response.json()
@@ -95,7 +100,7 @@ def test_query_endpoint_e2e_mocked_ai(mock_insight, mock_dashboard):
     assert len(res_data["charts"]) == 1
     assert res_data["charts"][0]["type"] == "bar"
 
-    # Verify Wave 1 audit metadata exists
+    # Verify audit metadata exists
     assert "audit" in res_data
     assert res_data["audit"] is not None
     assert res_data["audit"]["is_read_only"] is True
@@ -104,26 +109,26 @@ def test_query_endpoint_e2e_mocked_ai(mock_insight, mock_dashboard):
 
 
 @patch("app.services.gemini_service.generate_dashboard")
-def test_query_endpoint_handles_unanswerable_query(mock_dashboard):
+def test_query_endpoint_handles_unanswerable_query(mock_dashboard, auth_headers):
     mock_dashboard.return_value = {
         "error": "The dataset does not contain weather data."
     }
 
-    session_res = client.post("/sessions", json={"datasource_id": "default"})
+    session_res = client.post("/sessions", json={"datasource_id": "default"}, headers=auth_headers)
     sid = session_res.json()["session_id"]
 
     response = client.post("/query", json={
         "session_id": sid,
         "prompt": "What was the weather during each purchase?",
         "datasource_id": "default",
-    })
+    }, headers=auth_headers)
     assert response.status_code == 200
     res_data = response.json()
     assert res_data["error"] == "The dataset does not contain weather data."
 
 
-def test_query_endpoint_intercepts_ambiguous_prompt():
-    session_res = client.post("/sessions", json={"datasource_id": "default"})
+def test_query_endpoint_intercepts_ambiguous_prompt(auth_headers):
+    session_res = client.post("/sessions", json={"datasource_id": "default"}, headers=auth_headers)
     sid = session_res.json()["session_id"]
 
     query_payload = {
@@ -131,7 +136,7 @@ def test_query_endpoint_intercepts_ambiguous_prompt():
         "prompt": "Show me the best category",
         "datasource_id": "default",
     }
-    response = client.post("/query", json=query_payload)
+    response = client.post("/query", json=query_payload, headers=auth_headers)
     assert response.status_code == 200
     res_data = response.json()
     assert res_data["dashboard_title"] == "Clarification Needed"

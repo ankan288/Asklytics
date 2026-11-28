@@ -186,14 +186,17 @@ async def refresh(request: RefreshTokenRequest):
 
 
 @router.post("/logout")
-async def logout():
+async def logout(request: Request):
     """
-    Logout user (client-side, just clear tokens).
-
-    In JWT-based auth, logout is primarily client-side (delete tokens).
-    This endpoint serves as a confirmation endpoint.
+    Logout user and revoke active session in backend database.
     """
-    return {"status": "logged out", "message": "Please clear your tokens from local storage"}
+    auth_header = request.headers.get("Authorization", "")
+    token = AuthService.extract_token_from_header(auth_header)
+    if token:
+        user_service = UserService()
+        user_service.revoke_session(token)
+        logger.info("Session revoked in database on logout")
+    return {"status": "logged out", "message": "Session revoked successfully"}
 
 
 @router.get("/me", response_model=UserProfile)

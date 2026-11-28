@@ -1,9 +1,11 @@
 """
-User service - Basic user management for SQLite database.
+User service - Identity and session management with dedicated auth database.
+Stores only SHA-256 hashes of bearer credentials and manages revocation.
 """
 import sqlite3
 import uuid
 import logging
+import hashlib
 from datetime import datetime
 from typing import Dict, Optional, List
 from app.config import get_settings
@@ -13,23 +15,21 @@ logger = logging.getLogger(__name__)
 
 
 class UserService:
-    """Handles user CRUD operations with SQLite database."""
+    """Handles user CRUD and session operations with dedicated auth database."""
 
     def __init__(self):
         self.settings = get_settings()
 
     def _get_connection(self) -> sqlite3.Connection:
-        """Get database connection."""
-        conn = sqlite3.connect(self.settings.db_path)
-        conn.row_factory = sqlite3.Row  # Enable column access by name
+        """Get connection to dedicated authentication database."""
+        auth_db_path = getattr(self.settings, "auth_db_path", "./auth.db") or "./auth.db"
+        conn = sqlite3.connect(auth_db_path)
+        conn.row_factory = sqlite3.Row
         return conn
 
     def create_user(self, email: str, hashed_password: str, role: str = "user") -> str:
-        """
-        Create a new user with specified role.
-        """
+        """Create a new user with specified role."""
         user_id = str(uuid.uuid4())
-
         conn = self._get_connection()
         try:
             cursor = conn.cursor()
@@ -125,7 +125,10 @@ class UserService:
             conn.close()
 
     def create_session(self, user_id: str) -> Dict[str, str]:
-        """Create session with JWT tokens."""
+        """
+        Create session with JWT tokens.
+        Stores SHA-256 hashes of tokens rather than raw bearer tokens.
+        """
         try:
             tokens = AuthService.create_tokens(user_id)
 
@@ -134,24 +137,68 @@ class UserService:
 
             session_id = str(uuid.uuid4())
             expires_at = datetime.utcnow()
-            expires_at = expires_at.replace(day=expires_at.day + 7)
+            expires_at = expires_at.replace(day=min(expires_at.day + 7, 28))
+
+            # SHA-256 hash tokens before storage
+            access_hash = hashlib.sha256(tokens["access_token"].encode()).hexdigest()
+            refresh_hash = hashlib.sha256(tokens["refresh_token"].encode()).hexdigest()
 
             cursor.execute("""
-                INSERT INTO sessions (session_id, user_id, access_token, refresh_token, expires_at)
+                INSERT INTO sessions (session_id, user_id, access_token_hash, refresh_token_hash, expires_at)
                 VALUES (?, ?, ?, ?, ?)
             """, (
                 session_id,
                 user_id,
-                tokens["access_token"],
-                tokens["refresh_token"],
+                access_hash,
+                refresh_hash,
                 expires_at.isoformat()
             ))
             conn.commit()
             conn.close()
 
-            logger.debug(f"✓ Session created for user: {user_id}")
+            logger.debug(f"✓ Session created with hashed tokens for user: {user_id}")
             return tokens
 
         except Exception as e:
             logger.error(f"Error creating session: {e}")
             raise ValueError("Failed to create session")
+
+    def revoke_session(self, token: str) -> bool:
+        """Revoke a session by token hash on logout."""
+        if not token:
+            return False
+        token_hash = hashlib.sha256(token.strip().encode()).hexdigest()
+        conn = self._get_connection()
+        try:
+            cursor = conn.cursor()
+            cursor.execute("""
+                UPDATE sessions
+                SET revoked_at = ?
+                WHERE access_token_hash = ? OR refresh_token_hash = ?
+            """, (datetime.utcnow().isoformat(), token_hash, token_hash))
+            conn.commit()
+            return cursor.rowcount > 0
+        finally:
+            conn.close()
+
+    def is_session_revoked(self, token: str) -> bool:
+        """Check if session for token has been revoked."""
+        if not token:
+            return True
+        token_hash = hashlib.sha256(token.strip().encode()).hexdigest()
+        conn = self._get_connection()
+        try:
+            cursor = conn.cursor()
+            cursor.execute("""
+                SELECT revoked_at FROM sessions
+                WHERE access_token_hash = ? OR refresh_token_hash = ?
+            """, (token_hash, token_hash))
+            row = cursor.fetchone()
+            if not row:
+                return False  # If session not tracked in local DB, rely on JWT exp
+            return row["revoked_at"] is not None
+        except Exception as e:
+            logger.warning(f"Error checking token revocation: {e}")
+            return False
+        finally:
+            conn.close()

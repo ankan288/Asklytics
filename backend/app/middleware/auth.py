@@ -8,6 +8,7 @@ from fastapi import Request, HTTPException, status
 from starlette.middleware.base import BaseHTTPMiddleware
 from fastapi.responses import JSONResponse
 from app.services.auth_service import AuthService
+from app.services.user_service import UserService
 from app.config import get_settings
 
 logger = logging.getLogger(__name__)
@@ -63,42 +64,24 @@ class AuthMiddleware(BaseHTTPMiddleware):
         token = auth_header[7:].strip()  # Remove "Bearer " prefix
 
         try:
-            settings = get_settings()
-            user_id = None
-
-            # First try Supabase token format (doesn't require "type" field)
-            try:
-                payload = jwt.decode(
-                    token,
-                    settings.supabase_jwt_secret,
-                    algorithms=[settings.jwt_algorithm],
-                    options={"verify_aud": False}  # Supabase tokens may have different audience
-                )
-                user_id = payload.get("sub")
-                if user_id:
-                    logger.debug(f"✓ Authenticated via Supabase token: {user_id}")
-                    request.state.user_id = user_id
-                    response = await call_next(request)
-                    return response
-            except jwt.ExpiredSignatureError:
-                logger.warning("Supabase token expired")
-                return JSONResponse(
-                    status_code=status.HTTP_401_UNAUTHORIZED,
-                    content={"detail": "Token expired. Please log in again."},
-                    headers={"WWW-Authenticate": "Bearer"},
-                )
-            except jwt.InvalidTokenError as e:
-                logger.debug(f"Supabase token validation failed: {e}")
-                pass  # Try backend format below
-
-            # Fall back to backend token format (requires "type" field)
+            # Strictly enforce token type 'access' (rejects refresh tokens)
             user_id = AuthService.verify_token(token, token_type="access")
 
             if not user_id:
-                logger.warning("Invalid token - could not extract user_id")
+                logger.warning(f"Invalid or expired access token for {request.url.path}")
                 return JSONResponse(
                     status_code=status.HTTP_401_UNAUTHORIZED,
-                    content={"detail": "Invalid or expired token. Please log in again."},
+                    content={"detail": "Invalid or expired access token. Please log in again."},
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
+
+            # Check if token has been revoked (e.g. after logout)
+            user_service = UserService()
+            if user_service.is_session_revoked(token):
+                logger.warning(f"Revoked token presented for {request.url.path}")
+                return JSONResponse(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    content={"detail": "Session has been revoked. Please log in again."},
                     headers={"WWW-Authenticate": "Bearer"},
                 )
 

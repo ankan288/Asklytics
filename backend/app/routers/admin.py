@@ -66,23 +66,27 @@ async def get_admin_stats(admin_user: Dict = Depends(require_admin)):
 
     users_count = len(user_service.list_users(limit=1000))
 
-    # Query active conversations and sessions
+    # Query active conversations and sessions from dedicated auth database
     sessions_count = 0
     conversations_count = 0
     db_size_bytes = 0
 
-    if os.path.exists(settings.db_path):
-        db_size_bytes = os.path.getsize(settings.db_path)
+    auth_db = getattr(settings, "auth_db_path", "./auth.db") or "./auth.db"
+    if os.path.exists(auth_db):
+        db_size_bytes += os.path.getsize(auth_db)
         try:
-            conn = sqlite3.connect(settings.db_path)
+            conn = sqlite3.connect(auth_db)
             cur = conn.cursor()
-            cur.execute("SELECT COUNT(*) FROM sessions")
+            cur.execute("SELECT COUNT(*) FROM sessions WHERE revoked_at IS NULL")
             sessions_count = cur.fetchone()[0]
             cur.execute("SELECT COUNT(*) FROM conversations")
             conversations_count = cur.fetchone()[0]
             conn.close()
         except Exception:
             pass
+
+    if os.path.exists(settings.db_path):
+        db_size_bytes += os.path.getsize(settings.db_path)
 
     return {
         "status": "operational",

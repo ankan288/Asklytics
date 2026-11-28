@@ -1,8 +1,10 @@
 """
-Database initialization - Create/upgrade auth tables on app startup.
+Database initialization - Creates auth & identity tables in dedicated auth_db_path.
+Ensures physical separation of credentials from analytics datasets.
 """
 import sqlite3
 import logging
+import os
 from app.config import get_settings
 
 logger = logging.getLogger(__name__)
@@ -10,15 +12,18 @@ logger = logging.getLogger(__name__)
 
 def init_auth_tables():
     """
-    Create users, sessions, conversations, and conversation_turns tables.
-    Safe to call multiple times (uses IF NOT EXISTS).
+    Initialize users, sessions, conversations, and conversation_turns tables in auth_db_path.
+    Purges any legacy auth tables from sample.db to enforce physical isolation.
     """
     settings = get_settings()
-    conn = sqlite3.connect(settings.db_path)
+    auth_db_path = settings.auth_db_path or "./auth.db"
+    
+    # ─── 1. Initialize Dedicated Auth Database ─────────────────────────────
+    conn = sqlite3.connect(auth_db_path)
     cursor = conn.cursor()
 
     try:
-        # ─── Users Table ────────────────────────────────────────────────────
+        # Users Table
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS users (
                 user_id TEXT PRIMARY KEY,
@@ -30,30 +35,29 @@ def init_auth_tables():
                 role TEXT DEFAULT 'user'
             )
         """)
-        # Safe migration if table previously existed without role column
         try:
             cursor.execute("ALTER TABLE users ADD COLUMN role TEXT DEFAULT 'user'")
         except sqlite3.OperationalError:
             pass
 
-        logger.info("✓ users table ready")
+        logger.info(f"✓ users table ready in {auth_db_path}")
 
-        # ─── Sessions Table ─────────────────────────────────────────────────
+        # Sessions Table (stores SHA-256 token hashes rather than raw bearer tokens)
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS sessions (
                 session_id TEXT PRIMARY KEY,
                 user_id TEXT NOT NULL,
-                access_token TEXT UNIQUE NOT NULL,
-                refresh_token TEXT UNIQUE NOT NULL,
+                access_token_hash TEXT UNIQUE NOT NULL,
+                refresh_token_hash TEXT UNIQUE NOT NULL,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 expires_at TIMESTAMP NOT NULL,
                 revoked_at TIMESTAMP,
                 FOREIGN KEY (user_id) REFERENCES users(user_id)
             )
         """)
-        logger.info("✓ sessions table ready")
+        logger.info(f"✓ sessions table ready in {auth_db_path}")
 
-        # ─── Conversations Table ────────────────────────────────────────────
+        # Conversations Table
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS conversations (
                 conversation_id TEXT PRIMARY KEY,
@@ -65,9 +69,9 @@ def init_auth_tables():
                 FOREIGN KEY (user_id) REFERENCES users(user_id)
             )
         """)
-        logger.info("✓ conversations table ready")
+        logger.info(f"✓ conversations table ready in {auth_db_path}")
 
-        # ─── Conversation Turns Table (unlimited history!) ──────────────────
+        # Conversation Turns Table
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS conversation_turns (
                 turn_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -83,53 +87,58 @@ def init_auth_tables():
                 FOREIGN KEY (conversation_id) REFERENCES conversations(conversation_id)
             )
         """)
-        logger.info("✓ conversation_turns table ready")
+        logger.info(f"✓ conversation_turns table ready in {auth_db_path}")
 
-        # ─── Create Indexes for Performance ─────────────────────────────────
-        cursor.execute("""
-            CREATE INDEX IF NOT EXISTS idx_users_email ON users(email)
-        """)
-
-        cursor.execute("""
-            CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id)
-        """)
-
-        cursor.execute("""
-            CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at)
-        """)
-
-        cursor.execute("""
-            CREATE INDEX IF NOT EXISTS idx_conversations_user_id ON conversations(user_id)
-        """)
-
-        cursor.execute("""
-            CREATE INDEX IF NOT EXISTS idx_turns_conversation_id ON conversation_turns(conversation_id)
-        """)
-
-        logger.info("✓ all indexes created")
-
+        # Performance Indexes
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_users_email ON users(email)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_sessions_access_hash ON sessions(access_token_hash)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_sessions_refresh_hash ON sessions(refresh_token_hash)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_conversations_user ON conversations(user_id)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_turns_conversation ON conversation_turns(conversation_id)")
         conn.commit()
-        logger.info("✅ Authentication tables initialized successfully")
+        logger.info("✓ Authentication tables & indexes initialized in auth.db")
 
-    except Exception as e:
-        logger.error(f"❌ Error initializing auth tables: {e}")
-        conn.rollback()
-        raise
     finally:
         conn.close()
 
+    # ─── 2. Physical Isolation: Migrate and Purge Legacy Tables from Analytics DB ─
+    analytics_db = settings.db_path
+    if os.path.exists(analytics_db):
+        try:
+            a_conn = sqlite3.connect(analytics_db)
+            a_cur = a_conn.cursor()
+            
+            # Check if users exist in analytics DB to migrate
+            a_cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='users'")
+            if a_cur.fetchone():
+                logger.info("Migrating existing accounts from analytics db to auth db...")
+                a_conn.row_factory = sqlite3.Row
+                cur2 = a_conn.cursor()
+                cur2.execute("SELECT user_id, email, hashed_password, created_at, last_login, is_active, role FROM users")
+                old_users = cur2.fetchall()
+                
+                auth_conn = sqlite3.connect(auth_db_path)
+                auth_cur = auth_conn.cursor()
+                for u in old_users:
+                    try:
+                        auth_cur.execute("""
+                            INSERT OR IGNORE INTO users (user_id, email, hashed_password, created_at, last_login, is_active, role)
+                            VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """, (u["user_id"], u["email"], u["hashed_password"], u["created_at"], u["last_login"], u["is_active"], u["role"]))
+                    except Exception:
+                        pass
+                auth_conn.commit()
+                auth_conn.close()
+                logger.info("✓ Accounts migrated safely to auth.db")
 
-def cleanup_expired_sessions():
-    """
-    Delete expired sessions older than 7 days.
-    """
-    settings = get_settings()
-    conn = sqlite3.connect(settings.db_path)
-    cursor = conn.cursor()
-    try:
-        cursor.execute("""
-            DELETE FROM sessions WHERE expires_at < CURRENT_TIMESTAMP
-        """)
-        conn.commit()
-    finally:
-        conn.close()
+                # Purge auth tables from sample.db
+                a_cur.execute("DROP TABLE IF EXISTS sessions")
+                a_cur.execute("DROP TABLE IF EXISTS users")
+                a_cur.execute("DROP TABLE IF EXISTS conversation_turns")
+                a_cur.execute("DROP TABLE IF EXISTS conversations")
+                a_conn.commit()
+                logger.info("✓ Purged auth and identity tables from analytics sample.db")
+            
+            a_conn.close()
+        except Exception as e:
+            logger.warning(f"Note during legacy purge: {e}")

@@ -41,6 +41,19 @@ _FORBIDDEN_FUNCTIONS = {
     "char",
 }
 
+# Strict allow-list for default analytics datasource
+DEFAULT_ANALYTICS_TABLES: Set[str] = {"amazon_sales"}
+
+# Explicit deny-list of sensitive system, identity, and application tables
+DENIED_TABLES: Set[str] = {
+    "users",
+    "sessions",
+    "conversations",
+    "conversation_turns",
+    "sqlite_sequence",
+    "sqlite_stat1",
+}
+
 
 def get_schema_metadata(datasource_id: str = "default") -> Tuple[List[str], Dict[str, Set[str]]]:
     """
@@ -64,7 +77,19 @@ def get_schema_metadata(datasource_id: str = "default") -> Tuple[List[str], Dict
     try:
         cur = conn.cursor()
         cur.execute("SELECT name FROM sqlite_master WHERE type='table'")
-        tables = [r[0] for r in cur.fetchall() if not r[0].startswith("sqlite_")]
+        raw_tables = [r[0] for r in cur.fetchall()]
+
+        if datasource_id == "default":
+            tables = [
+                t for t in raw_tables
+                if t.lower() in DEFAULT_ANALYTICS_TABLES and t.lower() not in DENIED_TABLES
+            ]
+        else:
+            tables = [
+                t for t in raw_tables
+                if t.lower() not in DENIED_TABLES and not t.lower().startswith("sqlite_")
+            ]
+
         allowed_tables = [t.lower() for t in tables]
 
         for t in tables:
@@ -132,17 +157,21 @@ def validate_and_sanitize_sql(sql: str, datasource_id: str = "default") -> Tuple
     # Collect CTE aliases (Common Table Expressions defined in WITH clauses)
     cte_names = {cte.alias.lower() for cte in parsed.find_all(exp.CTE) if cte.alias}
 
-    # Table whitelisting check (ignore CTE aliases)
+    # Table whitelisting and deny-list check (ignore CTE aliases)
     referenced_tables = [table.name.lower() for table in parsed.find_all(exp.Table) if table.name]
     db_tables_accessed = []
 
-    if allowed_tables and referenced_tables:
+    if referenced_tables:
         for ref_table in referenced_tables:
             if ref_table in cte_names:
                 continue
-            if ref_table not in allowed_tables:
+            if ref_table in DENIED_TABLES or ref_table.startswith("sqlite_"):
                 raise PermissionError(
-                    f"Security Alert: Table '{ref_table}' is not in the allowed schema ({', '.join(allowed_tables)})."
+                    f"Security Alert: Table '{ref_table}' is restricted. Authentication, identity, and system tables cannot be queried."
+                )
+            if allowed_tables and ref_table not in allowed_tables:
+                raise PermissionError(
+                    f"Security Alert: Table '{ref_table}' is not in the allowed analytics schema ({', '.join(allowed_tables)})."
                 )
             db_tables_accessed.append(ref_table)
 
@@ -240,7 +269,20 @@ def execute_query_with_telemetry(
             return 1  # non-zero aborts the query
         return 0
 
+    # Engine-level SQLite Authorizer backstop (defense-in-depth against parser bypass)
+    allowed_tables, _ = get_schema_metadata(datasource_id)
+    allowed_set = {t.lower() for t in allowed_tables}
+
+    def _authorizer_callback(action, arg1, arg2, dbname, source):
+        if action == sqlite3.SQLITE_READ:
+            table_name = (arg1 or "").lower()
+            if table_name and (table_name not in allowed_set or table_name in DENIED_TABLES):
+                logger.error(f"SQLITE_DENY triggered on unauthorized table access: {table_name}")
+                return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
     try:
+        conn.set_authorizer(_authorizer_callback)
         conn.set_progress_handler(_progress_timeout, 1000)
         conn.row_factory = sqlite3.Row
         cur = conn.execute(sanitized_sql)
@@ -259,8 +301,11 @@ def execute_query_with_telemetry(
         if time.time() - exec_start >= MAX_EXECUTION_TIMEOUT_SECONDS:
             raise TimeoutError(f"Query execution timed out (exceeded {MAX_EXECUTION_TIMEOUT_SECONDS}s limit).")
         raise ValueError(f"SQL execution error: {e}")
+    except sqlite3.DatabaseError as e:
+        raise PermissionError(f"Security Alert: Execution denied by database authorizer: {e}")
     finally:
         try:
+            conn.set_authorizer(None)
             conn.set_progress_handler(None, 0)
         except Exception:
             pass
