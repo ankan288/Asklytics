@@ -1,10 +1,14 @@
 import type { ChartSpec } from "@/lib/types";
 
 function formatNumber(raw: unknown): string {
-  const n = Number(raw);
+  if (raw === null || raw === undefined) return "—";
+  const cleaned = typeof raw === "string" ? raw.replace(/[$€£¥₹,\s%]/g, "") : raw;
+  const n = Number(cleaned);
   if (isNaN(n)) return String(raw ?? "—");
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
-  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
+  const abs = Math.abs(n);
+  const sign = n < 0 ? "-" : "";
+  if (abs >= 1_000_000) return `${sign}${(abs / 1_000_000).toFixed(2)}M`;
+  if (abs >= 1_000) return `${sign}${(abs / 1_000).toFixed(1)}K`;
   return n.toLocaleString(undefined, { maximumFractionDigits: 2 });
 }
 

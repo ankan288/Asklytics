@@ -69,10 +69,7 @@ def test_line_chart_with_temporal_x_axis_retains_line_type():
 
 
 def test_kpi_card_extracts_single_scalar():
-    rows = [
-        {"total_revenue": 12500.50},
-        {"total_revenue": 8400.00},
-    ]
+    rows = [{"total_revenue": 12500.50}]
     raw_charts = [{
         "id": "c4",
         "type": "kpi",
@@ -82,3 +79,37 @@ def test_kpi_card_extracts_single_scalar():
     }]
     sanitized, _ = validate_and_sanitize_charts(raw_charts, rows)
     assert sanitized[0]["data"] == [{"value": 12500.50}]
+
+
+def test_kpi_card_aggregates_grouped_rows_accurately():
+    rows = [
+        {"category": "Electronics", "total_revenue": 12500.50},
+        {"category": "Fashion", "total_revenue": 8400.00},
+    ]
+    raw_charts = [{
+        "id": "c5",
+        "type": "kpi",
+        "title": "Overall Total Revenue",
+        "x_key": None,
+        "y_keys": ["total_revenue"],
+    }]
+    sanitized, corrections = validate_and_sanitize_charts(raw_charts, rows)
+    assert sanitized[0]["data"] == [{"value": 20900.50}]
+    assert any("KPI Safeguard" in c for c in corrections)
+
+
+def test_kpi_card_preserves_window_aggregate_scalar():
+    rows = [
+        {"payment_method": "Credit Card", "overall_revenue": 20900.50},
+        {"payment_method": "PayPal", "overall_revenue": 20900.50},
+    ]
+    raw_charts = [{
+        "id": "c6",
+        "type": "kpi",
+        "title": "Overall Revenue",
+        "x_key": None,
+        "y_keys": ["overall_revenue"],
+    }]
+    sanitized, corrections = validate_and_sanitize_charts(raw_charts, rows)
+    assert sanitized[0]["data"] == [{"value": 20900.50}]
+    assert len(corrections) == 0

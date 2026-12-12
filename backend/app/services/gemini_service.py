@@ -1,14 +1,13 @@
 """LLM API integration — Stage 1: query planning, Stage 2: grounded insight.
-   Supports Gemini (primary) with Groq fallback on failure."""
-import json, logging, re
-import httpx
+   Supports Gemini (primary) with Groq fallback on failure and strict request timeouts."""
+import json
+import logging
+import re
 from app.config import get_settings
 
 logger = logging.getLogger(__name__)
 
 # ── Stage 1: SQL + chart spec generation ──────────────────────────────────────
-# insight_summary deliberately excluded — it's generated in Stage 2 once we
-# have the actual query results, so insights are always grounded in real data.
 
 PLANNER_PROMPT = """You are a senior data analyst assistant embedded in a business intelligence dashboard.
 
@@ -48,6 +47,7 @@ Chart type selection rules:
 - "histogram" → showing frequency distribution of a single numerical variable (group data into bins or ranges in SQL)
 
 You may return multiple chart objects if the question has multiple angles.
+If combining a grouped chart (e.g. GROUP BY category) with an overall headline KPI card, compute the exact global headline value using a SQL window function (e.g. SUM(SUM(total_revenue)) OVER () AS overall_total_revenue) and bind the KPI chart's y_keys to that overall column.
 
 If the question CANNOT be answered from the available schema, return ONLY:
 { "error": "Clear explanation of why the question cannot be answered from this data." }
@@ -62,7 +62,6 @@ RULES:
 
 
 # ── Stage 2: Grounded insight from actual query results ────────────────────────
-# This runs AFTER SQL execution, so insights reference real numbers from the DB.
 
 INSIGHT_PROMPT = """You are a senior data analyst. You will receive a business question, the SQL used, and the ACTUAL rows returned by the database query.
 
@@ -96,7 +95,7 @@ def _build_planner_message(schema: str, prompt: str, history: list[dict]) -> str
 
 
 def _parse_response(text: str) -> dict:
-    """Extract JSON from Gemini's response, stripping any markdown fences."""
+    """Extract JSON from LLM response, stripping any markdown fences."""
     text = text.strip()
     fence = re.search(r"```(?:json)?\s*([\s\S]*?)```", text)
     if fence:
@@ -105,10 +104,12 @@ def _parse_response(text: str) -> dict:
 
 
 def _call_groq(system: str, message: str) -> str:
-    """Free fallback: Call Groq API using native Groq client with openai fallback."""
+    """Free fallback: Call Groq API with explicit request timeout."""
     settings = get_settings()
     if not settings.groq_api_key:
         raise ValueError("GROQ_API_KEY is not set in .env")
+
+    timeout_sec = float(getattr(settings, "llm_timeout_seconds", 30.0) or 30.0)
 
     try:
         from groq import Groq
@@ -117,7 +118,7 @@ def _call_groq(system: str, message: str) -> str:
         from openai import OpenAI
         client = OpenAI(
             api_key=settings.groq_api_key,
-            base_url="https://api.groq.com/openai/v1"
+            base_url="https://api.groq.com/openai/v1",
         )
 
     last_err = None
@@ -127,28 +128,35 @@ def _call_groq(system: str, message: str) -> str:
                 model=model_name,
                 messages=[
                     {"role": "system", "content": system},
-                    {"role": "user", "content": message}
+                    {"role": "user", "content": message},
                 ],
-                temperature=0.1
+                temperature=0.1,
+                timeout=timeout_sec,
             )
             return response.choices[0].message.content
         except Exception as e:
+            logger.warning(f"Groq {model_name} failed or timed out ({timeout_sec}s): {e}")
             last_err = e
             continue
     raise last_err or RuntimeError("All Groq models failed")
 
 
 def _call_llm(system: str, message: str) -> str:
-    """Call LLM with automatic fallback: Gemini -> Groq."""
+    """Call LLM with explicit HTTP timeouts and automatic fallback: Gemini -> Groq."""
     settings = get_settings()
+    timeout_sec = float(getattr(settings, "llm_timeout_seconds", 30.0) or 30.0)
+    timeout_ms = int(timeout_sec * 1000)
 
-    # Try Gemini first
+    # Try Gemini first with explicit HttpOptions timeout
     if settings.gemini_api_key:
         for model_name in ["gemini-3.5-flash-lite", "gemini-flash-latest", "gemini-2.0-flash-lite"]:
             try:
                 from google import genai
                 from google.genai import types
-                client = genai.Client(api_key=settings.gemini_api_key)
+                client = genai.Client(
+                    api_key=settings.gemini_api_key,
+                    http_options=types.HttpOptions(timeout=timeout_ms),
+                )
                 response = client.models.generate_content(
                     model=model_name,
                     contents=message,
@@ -159,9 +167,9 @@ def _call_llm(system: str, message: str) -> str:
                 )
                 return response.text
             except Exception as e:
-                logger.warning(f"Gemini {model_name} failed, trying next: {e}")
+                logger.warning(f"Gemini {model_name} failed or timed out ({timeout_sec}s), trying next: {e}")
 
-    # Fallback to Groq (free)
+    # Fallback to Groq
     if settings.groq_api_key:
         try:
             return _call_groq(system, message)
@@ -173,7 +181,7 @@ def _call_llm(system: str, message: str) -> str:
 
 
 def _call_gemini(system: str, message: str) -> str:
-    """Wrapper for backward compatibility - uses _call_llm with fallback."""
+    """Wrapper for backward compatibility - uses _call_llm with fallback and timeout."""
     return _call_llm(system, message)
 
 
@@ -195,12 +203,7 @@ def generate_dashboard(schema: str, prompt: str, history: list[dict]) -> dict:
 
 
 def generate_insight(prompt: str, sql: str, rows: list[dict]) -> dict:
-    """Stage 2 — Generate insight grounded in actual query results.
-
-    This runs AFTER SQL execution so the summary is always based on real data,
-    never on the model's prediction of what the data might contain.
-    """
-    # Cap rows to avoid token overflow; preserve first and last for range context
+    """Stage 2 — Generate insight grounded in actual query results."""
     sample = rows[:25] if len(rows) <= 25 else rows[:12] + rows[-12:]
     message = (
         f"BUSINESS QUESTION: {prompt}\n\n"

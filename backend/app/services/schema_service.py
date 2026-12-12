@@ -5,7 +5,7 @@ Strictly restricted to approved analytics tables. Excludes all auth, identity, a
 import sqlite3
 import json
 import logging
-from typing import Set
+from typing import Set, Optional
 from app.database.connection import get_file_connection, get_inmemory
 from app.config import get_settings
 
@@ -25,21 +25,22 @@ DENIED_TABLES: Set[str] = {
 }
 
 
-def _get_conn(datasource_id: str) -> tuple:
+def _get_conn(datasource_id: str, user_id: Optional[str] = None) -> tuple:
     if datasource_id == "default":
         return get_file_connection(get_settings().db_path), True
-    conn = get_inmemory(datasource_id)
+    conn = get_inmemory(datasource_id, user_id=user_id)
     if conn is None:
         raise ValueError(f"Unknown datasource: {datasource_id}")
     return conn, False
 
 
-def get_compact_schema(datasource_id: str = "default") -> str:
+def get_compact_schema(datasource_id: str = "default", user_id: Optional[str] = None) -> str:
     """
     Introspects only allow-listed analytics tables.
+    Enforces owner isolation when user_id is supplied.
     Guarantees that credentials, sessions, and personal data never enter the planner message.
     """
-    conn, should_close = _get_conn(datasource_id)
+    conn, should_close = _get_conn(datasource_id, user_id=user_id)
     try:
         conn.row_factory = sqlite3.Row
         cur = conn.cursor()

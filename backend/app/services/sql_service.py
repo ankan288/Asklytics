@@ -7,7 +7,7 @@ import logging
 from typing import Any, Dict, List, Tuple, Set, Optional
 import sqlglot
 from sqlglot import exp
-from app.database.connection import get_file_connection, get_inmemory
+from app.database.connection import get_file_connection, get_inmemory, assert_datasource_access
 from app.config import get_settings
 
 logger = logging.getLogger(__name__)
@@ -55,9 +55,10 @@ DENIED_TABLES: Set[str] = {
 }
 
 
-def get_schema_metadata(datasource_id: str = "default") -> Tuple[List[str], Dict[str, Set[str]]]:
+def get_schema_metadata(datasource_id: str = "default", user_id: Optional[str] = None) -> Tuple[List[str], Dict[str, Set[str]]]:
     """
     Retrieves allowed tables and their respective column names.
+    Enforces datasource ownership when user_id is supplied.
     Returns:
         (allowed_tables_list, {table_name: set_of_column_names})
     """
@@ -70,7 +71,7 @@ def get_schema_metadata(datasource_id: str = "default") -> Tuple[List[str], Dict
             return ["amazon_sales"], {"amazon_sales": set()}
         conn = sqlite3.connect(db_path)
     else:
-        conn = get_inmemory(datasource_id)
+        conn = get_inmemory(datasource_id, user_id=user_id)
         if conn is None:
             return [], {}
 
@@ -102,13 +103,17 @@ def get_schema_metadata(datasource_id: str = "default") -> Tuple[List[str], Dict
     return allowed_tables, columns_by_table
 
 
-def get_allowed_tables(datasource_id: str = "default") -> List[str]:
+def get_allowed_tables(datasource_id: str = "default", user_id: Optional[str] = None) -> List[str]:
     """Retrieves whitelisted tables for the active datasource."""
-    tables, _ = get_schema_metadata(datasource_id)
+    tables, _ = get_schema_metadata(datasource_id, user_id=user_id)
     return tables
 
 
-def validate_and_sanitize_sql(sql: str, datasource_id: str = "default") -> Tuple[str, Dict[str, Any]]:
+def validate_and_sanitize_sql(
+    sql: str,
+    datasource_id: str = "default",
+    user_id: Optional[str] = None,
+) -> Tuple[str, Dict[str, Any]]:
     """
     Parses and sanitizes SQL query using AST parsing via sqlglot.
     Enforces:
@@ -151,8 +156,8 @@ def validate_and_sanitize_sql(sql: str, datasource_id: str = "default") -> Tuple
         if fname in _FORBIDDEN_FUNCTIONS:
             raise PermissionError(f"Security Alert: Execution of function '{fname}' is forbidden.")
 
-    # Get allowed schema metadata
-    allowed_tables, columns_by_table = get_schema_metadata(datasource_id)
+    # Get allowed schema metadata (owner-checked)
+    allowed_tables, columns_by_table = get_schema_metadata(datasource_id, user_id=user_id)
 
     # Collect CTE aliases (Common Table Expressions defined in WITH clauses)
     cte_names = {cte.alias.lower() for cte in parsed.find_all(exp.CTE) if cte.alias}
@@ -195,17 +200,24 @@ def validate_and_sanitize_sql(sql: str, datasource_id: str = "default") -> Tuple
                     f"Security Alert: Column '{col_node.name}' does not exist in allowed tables ({', '.join(all_allowed_columns)})."
                 )
 
-    # Enforce LIMIT <= 1000
+    # Enforce LIMIT <= 1000 and record truncation metadata
     limit_node = parsed.args.get("limit")
+    limit_was_clamped = False
+    effective_limit = MAX_ROW_LIMIT
     if limit_node is None:
         parsed = parsed.limit(MAX_ROW_LIMIT)
+        limit_was_clamped = True
     else:
         try:
             current_limit = int(limit_node.expression.this)
             if current_limit > MAX_ROW_LIMIT or current_limit < 1:
                 parsed = parsed.limit(MAX_ROW_LIMIT)
+                limit_was_clamped = True
+            else:
+                effective_limit = current_limit
         except Exception:
             parsed = parsed.limit(MAX_ROW_LIMIT)
+            limit_was_clamped = True
 
     sanitized_sql = parsed.sql(dialect="sqlite")
 
@@ -215,29 +227,41 @@ def validate_and_sanitize_sql(sql: str, datasource_id: str = "default") -> Tuple
         "has_group_by": bool(parsed.args.get("group")),
         "has_order_by": bool(parsed.args.get("order")),
         "has_with_cte": bool(cte_names),
-        "limit_applied": MAX_ROW_LIMIT,
+        "limit_applied": effective_limit,
+        "limit_was_clamped": limit_was_clamped,
     }
 
     return sanitized_sql, ast_metadata
 
 
-def execute_query(sql: str, datasource_id: str = "default") -> List[Dict[str, Any]]:
+def execute_query(sql: str, datasource_id: str = "default", user_id: Optional[str] = None) -> List[Dict[str, Any]]:
     """Legacy wrapper for backwards-compatibility returning only row dictionaries."""
-    rows, _ = execute_query_with_telemetry(sql, datasource_id)
+    rows, _ = execute_query_with_telemetry(sql, datasource_id, user_id=user_id)
     return rows
 
 
 def execute_query_with_telemetry(
     sql: str,
     datasource_id: str = "default",
+    user_id: Optional[str] = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """
-    Validates SQL via AST, executes on a read-only SQLite connection, enforces 5.0s timeout,
+    Validates SQL via AST, checks datasource ownership, executes on a read-only SQLite
+    connection with SQLITE_DENY authorizer, enforces 5.0s timeout, detects truncation,
     and captures execution metrics.
-    Returns:
-        (rows, telemetry_dict)
     """
-    sanitized_sql, ast_metadata = validate_and_sanitize_sql(sql, datasource_id)
+    if user_id is not None:
+        assert_datasource_access(datasource_id, user_id)
+
+    sanitized_sql, ast_metadata = validate_and_sanitize_sql(sql, datasource_id, user_id=user_id)
+
+    # Probe LIMIT + 1 when safety ceiling is active so truncation is never silent
+    exec_sql = sanitized_sql
+    if ast_metadata.get("limit_applied") == MAX_ROW_LIMIT:
+        try:
+            exec_sql = sqlglot.parse_one(sanitized_sql, read="sqlite").limit(MAX_ROW_LIMIT + 1).sql(dialect="sqlite")
+        except Exception:
+            exec_sql = sanitized_sql
 
     start_time = time.perf_counter()
     should_close = False
@@ -257,7 +281,7 @@ def execute_query_with_telemetry(
                 conn = get_file_connection(db_path)
                 should_close = True
     else:
-        conn = get_inmemory(datasource_id)
+        conn = get_inmemory(datasource_id, user_id=user_id)
         if conn is None:
             raise ValueError(f"Unknown datasource: {datasource_id}")
         should_close = False
@@ -270,7 +294,7 @@ def execute_query_with_telemetry(
         return 0
 
     # Engine-level SQLite Authorizer backstop (defense-in-depth against parser bypass)
-    allowed_tables, _ = get_schema_metadata(datasource_id)
+    allowed_tables, _ = get_schema_metadata(datasource_id, user_id=user_id)
     allowed_set = {t.lower() for t in allowed_tables}
 
     def _authorizer_callback(action, arg1, arg2, dbname, source):
@@ -285,14 +309,18 @@ def execute_query_with_telemetry(
         conn.set_authorizer(_authorizer_callback)
         conn.set_progress_handler(_progress_timeout, 1000)
         conn.row_factory = sqlite3.Row
-        cur = conn.execute(sanitized_sql)
-        rows = [dict(r) for r in cur.fetchall()]
+        cur = conn.execute(exec_sql)
+        raw_rows = [dict(r) for r in cur.fetchall()]
+        truncated = len(raw_rows) > MAX_ROW_LIMIT
+        rows = raw_rows[:MAX_ROW_LIMIT] if truncated else raw_rows
         elapsed_ms = round((time.perf_counter() - start_time) * 1000, 2)
 
         telemetry = {
             "sanitized_sql": sanitized_sql,
             "execution_time_ms": elapsed_ms,
             "rows_scanned": len(rows),
+            "truncated": truncated,
+            "row_limit": MAX_ROW_LIMIT,
             "is_read_only": True,
             "ast_metadata": ast_metadata,
         }
@@ -305,7 +333,7 @@ def execute_query_with_telemetry(
         raise PermissionError(f"Security Alert: Execution denied by database authorizer: {e}")
     finally:
         try:
-            conn.set_authorizer(None)
+            conn.set_authorizer(lambda *args: sqlite3.SQLITE_OK)
             conn.set_progress_handler(None, 0)
         except Exception:
             pass

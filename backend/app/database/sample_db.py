@@ -75,7 +75,8 @@ def seed_database(db_path: str) -> None:
         logger.info(f"Seeding from: {path}")
         text = _read_csv(path)
         df = pd.read_csv(io.StringIO(text))
-        df.columns = [c.strip().lower().replace(" ", "_") for c in df.columns]
+        from app.services.csv_service import normalize_dataframe
+        df = normalize_dataframe(df)
         df.to_sql(TABLE_NAME, conn, if_exists="replace", index=False)
         conn.commit()
         logger.info(f"Seeded {len(df):,} rows into '{TABLE_NAME}'")

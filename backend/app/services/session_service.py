@@ -1,5 +1,7 @@
-"""In-memory session store with TTL and conversation history."""
-import uuid, time, logging
+"""In-memory session store with TTL, ownership binding, and conversation history."""
+import uuid
+import time
+import logging
 from typing import Optional
 
 logger = logging.getLogger(__name__)
@@ -9,10 +11,11 @@ MAX_HISTORY = 10    # keep last 10 turns per session
 _sessions: dict[str, dict] = {}
 
 
-def create_session(datasource_id: str = "default") -> str:
+def create_session(datasource_id: str = "default", user_id: Optional[str] = None) -> str:
     session_id = str(uuid.uuid4())
     _sessions[session_id] = {
         "datasource_id": datasource_id,
+        "user_id": user_id,
         "history": [],
         "created_at": time.time(),
         "last_used": time.time(),
@@ -21,11 +24,20 @@ def create_session(datasource_id: str = "default") -> str:
     return session_id
 
 
-def get_session(session_id: str) -> Optional[dict]:
+def get_session(session_id: str, user_id: Optional[str] = None) -> Optional[dict]:
     s = _sessions.get(session_id)
     if s:
+        if user_id is not None and s.get("user_id") is not None and s["user_id"] != user_id:
+            raise PermissionError("Forbidden: Session belongs to another account.")
         s["last_used"] = time.time()
     return s
+
+
+def assert_session_owner(session_id: str, user_id: Optional[str]) -> None:
+    """Verify that an existing session belongs to user_id."""
+    s = _sessions.get(session_id)
+    if s and s.get("user_id") is not None and s["user_id"] != user_id:
+        raise PermissionError("Forbidden: Session belongs to another account.")
 
 
 def append_history(session_id: str, user_prompt: str, sql: str, chart_titles: list[str]) -> None:
@@ -46,7 +58,9 @@ def get_history(session_id: str) -> list[dict]:
     return s["history"] if s else []
 
 
-def delete_session(session_id: str) -> bool:
+def delete_session(session_id: str, user_id: Optional[str] = None) -> bool:
+    if user_id is not None:
+        assert_session_owner(session_id, user_id)
     return _sessions.pop(session_id, None) is not None
 
 

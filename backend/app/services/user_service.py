@@ -6,7 +6,7 @@ import sqlite3
 import uuid
 import logging
 import hashlib
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Dict, Optional, List
 from app.config import get_settings
 from app.services.auth_service import AuthService
@@ -136,8 +136,7 @@ class UserService:
             cursor = conn.cursor()
 
             session_id = str(uuid.uuid4())
-            expires_at = datetime.utcnow()
-            expires_at = expires_at.replace(day=min(expires_at.day + 7, 28))
+            expires_at = datetime.utcnow() + timedelta(days=7)
 
             # SHA-256 hash tokens before storage
             access_hash = hashlib.sha256(tokens["access_token"].encode()).hexdigest()

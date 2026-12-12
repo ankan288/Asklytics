@@ -2,7 +2,7 @@
 import { motion, type Variants } from "framer-motion";
 import { ChartCard } from "./ChartCard";
 import { AuditDrawer } from "./AuditDrawer";
-import { Lightbulb, Sparkles } from "lucide-react";
+import { Lightbulb, Sparkles, AlertTriangle } from "lucide-react";
 import type { DashboardResponse } from "@/lib/types";
 
 interface Props {
@@ -50,6 +50,17 @@ export function Dashboard({ dashboard, showSQL = false, onSuggestionClick }: Pro
         >
           <Lightbulb className="shrink-0 text-indigo-400 mt-0.5" size={16} />
           <p className="text-slate-300 text-sm leading-relaxed">{dashboard.insight_summary}</p>
+        </motion.div>
+      )}
+
+      {/* Data Limitations & Truncation Notice (never silently cut results) */}
+      {dashboard.data_limitations && (
+        <motion.div
+          variants={fadeUp}
+          className="flex gap-3 bg-amber-950/40 border border-amber-800/60 rounded-xl p-3.5"
+        >
+          <AlertTriangle className="shrink-0 text-amber-400 mt-0.5" size={16} />
+          <p className="text-amber-200 text-xs leading-relaxed">{dashboard.data_limitations}</p>
         </motion.div>
       )}
 
