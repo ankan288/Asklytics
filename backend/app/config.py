@@ -7,7 +7,8 @@ class Settings(BaseSettings):
     # LLM
     gemini_api_key: str = ""
     groq_api_key: str = ""  # Free fallback when Gemini fails
-    llm_timeout_seconds: float = 30.0  # Explicit request timeout for AI provider calls
+    llm_timeout_seconds: float = 30.0  # Total deadline for AI provider calls
+    llm_max_attempts: int = 3  # Maximum retry/fallback attempts per stage call
 
     # CORS - Updated for Render deployment
     cors_origin: str = "http://localhost:3000"  # Will be overridden in production

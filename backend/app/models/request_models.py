@@ -1,6 +1,6 @@
 import re
 from pydantic import BaseModel, Field, field_validator
-from typing import Optional
+from typing import Optional, List
 
 
 class CreateSessionRequest(BaseModel):
@@ -20,6 +20,8 @@ class QueryRequest(BaseModel):
     prompt: str = Field(..., min_length=2, max_length=2000, description="Natural language question")
     datasource_id: str = Field("default", min_length=1, max_length=100, description="Datasource identifier")
     skip_disambiguation: bool = False
+    offset: int = Field(0, ge=0, le=100000, description="Row pagination offset")
+    clear_filters: Optional[List[str]] = Field(None, description="Explicit filter keys to clear before executing query")
 
     @field_validator("prompt")
     @classmethod
@@ -27,7 +29,6 @@ class QueryRequest(BaseModel):
         cleaned = v.strip()
         if len(cleaned) < 2:
             raise ValueError("Question must be at least 2 characters long")
-        # Reject control characters or null bytes
         if "\x00" in cleaned or re.search(r"[\x01-\x08\x0b\x0c\x0e-\x1f]", cleaned):
             raise ValueError("Question contains invalid control characters")
         return cleaned
@@ -39,3 +40,9 @@ class QueryRequest(BaseModel):
         if not re.match(r"^[a-zA-Z0-9_\-\.]+$", cleaned):
             raise ValueError("Identifier contains invalid characters")
         return cleaned
+
+
+class ExportRequest(BaseModel):
+    session_id: str = Field(..., min_length=1, max_length=128)
+    sql: str = Field(..., min_length=6, max_length=8000)
+    datasource_id: str = Field("default", min_length=1, max_length=100)

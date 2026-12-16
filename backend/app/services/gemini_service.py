@@ -1,8 +1,10 @@
 """LLM API integration — Stage 1: query planning, Stage 2: grounded insight.
-   Supports Gemini (primary) with Groq fallback on failure and strict request timeouts."""
+   Enforces a strict total deadline, capped retry budget, transient-only retries, and Gemini -> Groq fallback."""
 import json
 import logging
 import re
+import time
+from typing import Optional
 from app.config import get_settings
 
 logger = logging.getLogger(__name__)
@@ -14,7 +16,7 @@ PLANNER_PROMPT = """You are a senior data analyst assistant embedded in a busine
 You will receive:
 1. A compact database schema with column names, data types, value ranges, and 2 sample rows
 2. A user's natural-language business question
-3. (Optional) Prior conversation turns for follow-up context
+3. (Optional) Prior conversation turns and explicit filter state for follow-up context
 
 Your job is to respond ONLY with a single valid JSON object — no markdown, no explanation text.
 
@@ -103,26 +105,62 @@ def _parse_response(text: str) -> dict:
     return json.loads(text)
 
 
-def _call_groq(system: str, message: str) -> str:
-    """Free fallback: Call Groq API with explicit request timeout."""
+def _is_transient_error(exc: Exception) -> bool:
+    """
+    Identify whether an error is temporary/transient and eligible for retry.
+    Permanent client errors (400, 401, 403, invalid API key) fail immediately without burning retries.
+    """
+    if isinstance(exc, TimeoutError):
+        return True
+    msg = str(exc).lower()
+    permanent_markers = ("401", "403", "unauthorized", "forbidden", "invalid api key", "api_key_invalid", "400", "bad request")
+    if any(m in msg for m in permanent_markers):
+        return False
+
+    transient_markers = (
+        "timeout", "timed out", "429", "rate limit", "too many requests",
+        "500", "502", "503", "504", "temporarily unavailable", "service unavailable",
+        "overloaded", "connection error", "connecterror", "readtimeout",
+    )
+    return any(m in msg for m in transient_markers)
+
+
+def _call_groq(system: str, message: str, deadline: Optional[float] = None, max_attempts: Optional[int] = None) -> str:
+    """Call Groq API with explicit total deadline, zero hidden SDK retries, and transient-only retry policy."""
     settings = get_settings()
     if not settings.groq_api_key:
         raise ValueError("GROQ_API_KEY is not set in .env")
 
-    timeout_sec = float(getattr(settings, "llm_timeout_seconds", 30.0) or 30.0)
+    total_deadline = float(getattr(settings, "llm_timeout_seconds", 30.0) or 30.0)
+    if deadline is None:
+        deadline = time.monotonic() + total_deadline
+    attempt_cap = int(max_attempts if max_attempts is not None else getattr(settings, "llm_max_attempts", 3) or 3)
 
     try:
         from groq import Groq
-        client = Groq(api_key=settings.groq_api_key)
+        try:
+            client = Groq(api_key=settings.groq_api_key, max_retries=0)
+        except TypeError:
+            # Support test mocks like `lambda api_key: mock_client`
+            client = Groq(api_key=settings.groq_api_key)
     except ImportError:
         from openai import OpenAI
         client = OpenAI(
             api_key=settings.groq_api_key,
             base_url="https://api.groq.com/openai/v1",
+            max_retries=0,
         )
 
     last_err = None
+    attempts = 0
     for model_name in ["openai/gpt-oss-120b", "qwen/qwen3.8-27b", "llama-3.3-70b-versatile"]:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("AI request exceeded total deadline. Please try again.")
+        if attempts >= attempt_cap:
+            break
+
+        attempts += 1
         try:
             response = client.chat.completions.create(
                 model=model_name,
@@ -131,32 +169,58 @@ def _call_groq(system: str, message: str) -> str:
                     {"role": "user", "content": message},
                 ],
                 temperature=0.1,
-                timeout=timeout_sec,
+                timeout=round(remaining, 2),
             )
             return response.choices[0].message.content
         except Exception as e:
-            logger.warning(f"Groq {model_name} failed or timed out ({timeout_sec}s): {e}")
+            logger.warning(f"Groq {model_name} attempt {attempts}/{attempt_cap} failed: {e}")
             last_err = e
+            if not _is_transient_error(e) and "404" not in str(e).lower():
+                raise
             continue
-    raise last_err or RuntimeError("All Groq models failed")
+
+    if deadline - time.monotonic() <= 0:
+        raise TimeoutError("AI request exceeded total deadline. Please try again.")
+    raise last_err or RuntimeError("Groq failed within retry budget")
 
 
-def _call_llm(system: str, message: str) -> str:
-    """Call LLM with explicit HTTP timeouts and automatic fallback: Gemini -> Groq."""
+def _call_llm(system: str, message: str, deadline: Optional[float] = None) -> str:
+    """
+    Call LLM providers within a single shared total deadline and attempt cap.
+    Retries only temporary/transient failures; permanent errors fail fast.
+    """
     settings = get_settings()
-    timeout_sec = float(getattr(settings, "llm_timeout_seconds", 30.0) or 30.0)
-    timeout_ms = int(timeout_sec * 1000)
+    total_deadline = float(getattr(settings, "llm_timeout_seconds", 30.0) or 30.0)
+    if deadline is None:
+        deadline = time.monotonic() + total_deadline
+    max_attempts = int(getattr(settings, "llm_max_attempts", 3) or 3)
 
-    # Try Gemini first with explicit HttpOptions timeout
+    if not settings.gemini_api_key and not settings.groq_api_key:
+        raise ValueError("No LLM API keys configured (GEMINI_API_KEY or GROQ_API_KEY)")
+
+    attempts = 0
+    last_err: Optional[Exception] = None
+
+    # 1. Try Gemini models within deadline & attempt budget
     if settings.gemini_api_key:
+        from google import genai
+        from google.genai import types
+
         for model_name in ["gemini-3.5-flash-lite", "gemini-flash-latest", "gemini-2.0-flash-lite"]:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("AI request exceeded total deadline. Please try again.")
+            if attempts >= max_attempts:
+                break
+
+            attempts += 1
+            timeout_ms = max(500, int(remaining * 1000))
             try:
-                from google import genai
-                from google.genai import types
-                client = genai.Client(
-                    api_key=settings.gemini_api_key,
-                    http_options=types.HttpOptions(timeout=timeout_ms),
+                http_opts = types.HttpOptions(
+                    timeout=timeout_ms,
+                    retry_options=types.HttpRetryOptions(attempts=1),
                 )
+                client = genai.Client(api_key=settings.gemini_api_key, http_options=http_opts)
                 response = client.models.generate_content(
                     model=model_name,
                     contents=message,
@@ -167,34 +231,45 @@ def _call_llm(system: str, message: str) -> str:
                 )
                 return response.text
             except Exception as e:
-                logger.warning(f"Gemini {model_name} failed or timed out ({timeout_sec}s), trying next: {e}")
+                logger.warning(f"Gemini {model_name} attempt {attempts}/{max_attempts} failed: {e}")
+                last_err = e
+                if not _is_transient_error(e) and "404" not in str(e).lower():
+                    # Permanent error (e.g., invalid key / bad request) fails immediately unless Groq can run
+                    break
 
-    # Fallback to Groq
-    if settings.groq_api_key:
-        try:
-            return _call_groq(system, message)
-        except Exception as e:
-            logger.error(f"All LLM providers failed. Groq error: {e}")
-            raise
+    # 2. Fallback to Groq using remaining deadline & remaining attempt budget
+    remaining_attempts = max(0, max_attempts - attempts)
+    if settings.groq_api_key and remaining_attempts > 0:
+        if deadline - time.monotonic() <= 0:
+            raise TimeoutError("AI request exceeded total deadline. Please try again.")
+        return _call_groq(system, message, deadline=deadline, max_attempts=remaining_attempts)
 
-    raise ValueError("No LLM API keys configured (GEMINI_API_KEY or GROQ_API_KEY)")
+    if deadline - time.monotonic() <= 0 or isinstance(last_err, TimeoutError):
+        raise TimeoutError("AI request exceeded total deadline. Please try again.")
+    if last_err:
+        raise last_err
+    raise RuntimeError("AI request retry budget exhausted.")
 
 
-def _call_gemini(system: str, message: str) -> str:
-    """Wrapper for backward compatibility - uses _call_llm with fallback and timeout."""
-    return _call_llm(system, message)
+def _call_gemini(system: str, message: str, deadline: Optional[float] = None) -> str:
+    """Wrapper for backward compatibility - uses _call_llm with deadline and bounded retries."""
+    return _call_llm(system, message, deadline=deadline)
 
 
 def generate_dashboard(schema: str, prompt: str, history: list[dict]) -> dict:
-    """Stage 1 — Generate SQL + chart specs from schema and user question."""
+    """Stage 1 — Generate SQL + chart specs within a shared total deadline."""
+    settings = get_settings()
+    deadline = time.monotonic() + float(getattr(settings, "llm_timeout_seconds", 30.0) or 30.0)
     message = _build_planner_message(schema, prompt, history)
-    raw = _call_gemini(PLANNER_PROMPT, message)
+    raw = _call_gemini(PLANNER_PROMPT, message, deadline=deadline)
     try:
         return _parse_response(raw)
     except json.JSONDecodeError:
-        logger.warning("Stage 1 first parse failed, retrying...")
+        if deadline - time.monotonic() <= 1.0:
+            return {"error": "AI request timed out before returning valid JSON. Please try again."}
+        logger.warning("Stage 1 first parse failed, retrying once within remaining deadline...")
         retry = message + "\n\nIMPORTANT: Respond with ONLY valid JSON, no other text."
-        raw2 = _call_gemini(PLANNER_PROMPT, retry)
+        raw2 = _call_gemini(PLANNER_PROMPT, retry, deadline=deadline)
         try:
             return _parse_response(raw2)
         except json.JSONDecodeError as e:
@@ -203,7 +278,9 @@ def generate_dashboard(schema: str, prompt: str, history: list[dict]) -> dict:
 
 
 def generate_insight(prompt: str, sql: str, rows: list[dict]) -> dict:
-    """Stage 2 — Generate insight grounded in actual query results."""
+    """Stage 2 — Generate insight grounded in actual query results within total deadline."""
+    settings = get_settings()
+    deadline = time.monotonic() + float(getattr(settings, "llm_timeout_seconds", 30.0) or 30.0)
     sample = rows[:25] if len(rows) <= 25 else rows[:12] + rows[-12:]
     message = (
         f"BUSINESS QUESTION: {prompt}\n\n"
@@ -211,7 +288,7 @@ def generate_insight(prompt: str, sql: str, rows: list[dict]) -> dict:
         f"ACTUAL DATA ({len(rows)} total rows, showing up to 25):\n"
         f"{json.dumps(sample, default=str, indent=2)}"
     )
-    raw = _call_gemini(INSIGHT_PROMPT, message)
+    raw = _call_gemini(INSIGHT_PROMPT, message, deadline=deadline)
     try:
         parsed = _parse_response(raw)
         return {

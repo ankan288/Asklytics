@@ -21,7 +21,7 @@ import { useAuth } from "@/hooks/useAuth";
 const FloatingLines = dynamic(() => import("@/components/ui/FloatingLines"), { ssr: false });
 const SplitText = dynamic(() => import("@/components/ui/SplitText"), { ssr: false });
 const TextRevealByWord = dynamic(() => import("@/components/ui/TextRevealByWord").then(m => ({ default: m.TextRevealByWord })), { ssr: false });
-import { postQuery, createConversation, addConversationTurn } from "@/lib/api";
+import { postQuery, exportQueryCsv, createConversation, addConversationTurn } from "@/lib/api";
 import type { ChatMessage, DashboardResponse, UploadResponse, ClarificationPayload } from "@/lib/types";
 
 const EXAMPLE_QUERIES = [
@@ -379,7 +379,27 @@ export default function DashboardPage() {
                     animate={{ opacity: 1, y: 0 }}
                     transition={{ duration: 0.4, ease: "easeOut" }}
                   >
-                    <Dashboard dashboard={dashboard} showSQL onSuggestionClick={handleSend} />
+                    <Dashboard
+                      dashboard={dashboard}
+                      showSQL
+                      onSuggestionClick={handleSend}
+                      onClearFilter={(key) => {
+                        if (!sessionId) return;
+                        const label = key === "*" ? "Show data without any filters" : `Clear the ${key} filter and re-run`;
+                        postQuery(sessionId, label, datasourceId, [key])
+                          .then((res) => {
+                            setDashboards((prev) => [...prev, res]);
+                            showToast("Filter updated", "info");
+                          })
+                          .catch((err) => showToast(err.message || "Failed to clear filter", "error"));
+                      }}
+                      onExportCsv={(sql) => {
+                        if (!sessionId) return;
+                        exportQueryCsv(sessionId, sql, datasourceId).catch((err) =>
+                          showToast(err.message || "CSV export failed", "error")
+                        );
+                      }}
+                    />
                   </motion.div>
                 ))}
               </div>

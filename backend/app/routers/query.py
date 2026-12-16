@@ -1,6 +1,9 @@
+import csv
+import io
 import logging
 from fastapi import APIRouter, HTTPException, Depends, status
-from app.models.request_models import QueryRequest
+from fastapi.responses import StreamingResponse
+from app.models.request_models import QueryRequest, ExportRequest
 from app.models.response_models import (
     DashboardResponse,
     ChartSpec,
@@ -52,10 +55,11 @@ def query(
                 dashboard_title="Clarification Needed",
                 insight_summary=ambiguity_data["question"],
                 clarification=ClarificationPayload(**ambiguity_data),
+                active_filters=state_manager.get_conversation_state(body.session_id).active_filters,
                 follow_up_suggestions=[opt["label"] for opt in ambiguity_data["options"]],
             )
 
-    # 3. Get history, owner-checked schema, structured analytical state, and semantic definitions
+    # 3. Get history, owner-checked schema, explicit filter intents, and semantic definitions
     history = session_service.get_history(body.session_id)
     try:
         schema = schema_service.get_compact_schema(body.datasource_id, user_id=user_id)
@@ -68,19 +72,21 @@ def query(
             )
         return DashboardResponse(error=sanitize_error_message(str(e)))
 
-    # Enrich prompt with multi-turn state and semantic standards
+    # Handle explicit/natural-language filter clearing BEFORE planning Stage 1
+    state_manager.apply_prompt_filter_intents(body.session_id, body.prompt, body.clear_filters)
+
     state_ctx = state_manager.build_state_prompt_context(body.session_id)
     semantic_ctx = semantic_layer.format_semantic_prompt_context()
     enriched_prompt = body.prompt
     if state_ctx or semantic_ctx:
         enriched_prompt = f"{body.prompt}\n{state_ctx}\n{semantic_ctx}"
 
-    # 4. Stage 1 — generate SQL + chart specs with timeout handling
+    # 4. Stage 1 — generate SQL + chart specs with deadline & retry limits
     try:
         ai_response = gemini_service.generate_dashboard(schema, enriched_prompt, history)
     except TimeoutError:
         return DashboardResponse(
-            error="The AI analytics engine timed out while generating your query. Please try again."
+            error="The AI analytics engine exceeded its response deadline. Please try again."
         )
     except ValueError as e:
         return DashboardResponse(error=sanitize_error_message(str(e)))
@@ -93,11 +99,16 @@ def query(
     if "error" in ai_response and len(ai_response) == 1:
         return DashboardResponse(error=sanitize_error_message(ai_response["error"]))
 
-    # 5. Execute SQL against the real database with AST safety, authorizer, owner check & truncation detection
+    # 5. Execute SQL with AST safety, text bounds, authorizer, owner check & exact truncation count
     sql = ai_response.get("sql", "")
     telemetry = {}
     try:
-        rows, telemetry = sql_service.execute_query_with_telemetry(sql, body.datasource_id, user_id=user_id)
+        rows, telemetry = sql_service.execute_query_with_telemetry(
+            sql,
+            body.datasource_id,
+            user_id=user_id,
+            offset=body.offset,
+        )
     except (PermissionError, ValueError, TimeoutError) as e:
         return DashboardResponse(
             sql=sql,
@@ -115,11 +126,14 @@ def query(
     except Exception as e:
         logger.warning(f"Insight generation failed (non-fatal): {e}")
 
-    # Surface explicit truncation warning when results hit the 1,000-row safety limit
-    if telemetry.get("truncated"):
+    total_available = telemetry.get("total_rows_available", len(rows))
+    is_truncated = bool(telemetry.get("truncated"))
+
+    # Label partial previews explicitly whenever results are capped
+    if is_truncated:
         truncation_notice = (
-            f"Results were truncated at the {telemetry.get('row_limit', 1000):,}-row safety ceiling; "
-            f"additional matching rows exist in the dataset."
+            f"Partial preview: showing {len(rows):,} of {total_available:,} matching rows "
+            f"(preview ceiling: {telemetry.get('row_limit', 1000):,} rows). Export CSV for full rows."
         )
         data_limitations = f"{truncation_notice} {data_limitations}".strip() if data_limitations else truncation_notice
 
@@ -135,9 +149,30 @@ def query(
     consensus_res = consensus_service.compare_sql_semantics(sql)
     consensus_data = ConsensusData(**consensus_res.model_dump())
 
-    # 8. VisEval Deterministic Chart Validation (including KPI scalar aggregation)
+    # 8. VisEval Deterministic Chart Validation (separate KPI calculation from preview ceiling on truncated sets)
     raw_charts = ai_response.get("charts", [])
     sanitized_charts_raw, chart_corrections = chart_validator.validate_and_sanitize_charts(raw_charts, rows)
+
+    if is_truncated:
+        kpi_cols = [
+            c["y_keys"][0]
+            for c in sanitized_charts_raw
+            if c.get("type", "").lower() == "kpi" and c.get("y_keys")
+        ]
+        if kpi_cols:
+            try:
+                exact_totals = sql_service.compute_exact_kpi_totals(sql, kpi_cols, body.datasource_id, user_id=user_id)
+                for c in sanitized_charts_raw:
+                    if c.get("type", "").lower() == "kpi" and c.get("y_keys"):
+                        k = c["y_keys"][0]
+                        if k in exact_totals:
+                            c["data"] = [{"value": exact_totals[k]}]
+                            chart_corrections.append(
+                                f"KPI Exact Total: Computed '{k}' over all {total_available:,} matching rows independently of the 1,000-row preview limit."
+                            )
+            except Exception as e:
+                logger.warning(f"Full-dataset KPI aggregation skipped: {e}")
+
     charts = [
         ChartSpec(
             id=c.get("id", f"chart-{i+1}"),
@@ -152,8 +187,8 @@ def query(
         for i, c in enumerate(sanitized_charts_raw)
     ]
 
-    # 9. Update multi-turn state & session history
-    state_manager.update_state_from_turn(body.session_id, body.prompt, sql)
+    # 9. Persist multi-turn analytical state & session history to auth.db
+    updated_state = state_manager.update_state_from_turn(body.session_id, body.prompt, sql)
     session_service.append_history(
         body.session_id,
         body.prompt,
@@ -161,15 +196,14 @@ def query(
         [c.title for c in charts],
     )
 
-    # Build dynamic trust audit metadata
     ast_meta = telemetry.get("ast_metadata", {})
     dynamic_assumptions = []
     if ast_meta.get("has_window_function"):
         dynamic_assumptions.append("Used SQL window functions for chronological/rank computation")
     if ast_meta.get("has_with_cte"):
         dynamic_assumptions.append("Synthesized query using Common Table Expressions (CTE)")
-    if telemetry.get("truncated"):
-        dynamic_assumptions.append("Query output truncated at enforced safety ceiling of 1,000 rows")
+    if is_truncated:
+        dynamic_assumptions.append(f"Preview limited to {len(rows):,} of {total_available:,} total matching rows")
     else:
         dynamic_assumptions.append(f"Complete result set bounded to {len(rows)} rows")
     dynamic_assumptions.append("Kernel-level read-only driver enforced")
@@ -185,6 +219,9 @@ def query(
         sanitized_sql=telemetry.get("sanitized_sql", sql),
         execution_time_ms=telemetry.get("execution_time_ms", 0.0),
         rows_scanned=telemetry.get("rows_scanned", len(rows)),
+        total_rows_available=total_available,
+        truncated=is_truncated,
+        row_limit=telemetry.get("row_limit", 1000),
         is_read_only=telemetry.get("is_read_only", True),
         confidence_score=dynamic_confidence,
         assumptions=dynamic_assumptions,
@@ -199,8 +236,43 @@ def query(
         charts=charts,
         insight_summary=insight_summary,
         data_limitations=data_limitations,
+        active_filters=updated_state.active_filters,
         follow_up_suggestions=ai_response.get("follow_up_suggestions", []),
         audit=audit_data,
         clarification=None,
         error=None,
+    )
+
+
+@router.post("/export")
+def export_query_csv(
+    body: ExportRequest,
+    user_id: str = Depends(get_current_user),
+):
+    """Export full filtered results (beyond the 1,000-row UI preview limit) as a safe CSV download."""
+    try:
+        assert_datasource_access(body.datasource_id, user_id)
+        session_service.assert_session_owner(body.session_id, user_id)
+        rows, _ = sql_service.execute_query_with_telemetry(
+            body.sql,
+            body.datasource_id,
+            user_id=user_id,
+            max_limit=sql_service.MAX_EXPORT_LIMIT,
+        )
+    except PermissionError as e:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(e))
+    except (ValueError, TimeoutError) as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=sanitize_error_message(str(e)))
+
+    buf = io.StringIO()
+    if rows:
+        writer = csv.DictWriter(buf, fieldnames=list(rows[0].keys()))
+        writer.writeheader()
+        writer.writerows(rows)
+    buf.seek(0)
+
+    return StreamingResponse(
+        iter([buf.getvalue()]),
+        media_type="text/csv",
+        headers={"Content-Disposition": 'attachment; filename="asklytics_export.csv"'},
     )

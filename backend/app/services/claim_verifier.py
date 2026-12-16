@@ -384,7 +384,9 @@ def verify_insight(
                 for nc in num_cols:
                     ev = _to_float(ent_row.get(nc))
                     if ev is not None:
-                        candidates.append((ev, f"'{ent_val}' {nc}", True, ent_val))
+                        is_pct_col = any(w in nc.lower() for w in ("pct", "percent", "rate", "share", "ratio", "discount"))
+                        if not is_pct or is_pct_col:
+                            candidates.append((ev, f"'{ent_val}' {nc}", True, ent_val))
                         if is_pct and nc in col_stats and col_stats[nc]["sum"] != 0:
                             share_pct = (ev / col_stats[nc]["sum"]) * 100.0
                             candidates.append((share_pct, f"'{ent_val}' share of {nc}", True, ent_val))
@@ -393,17 +395,21 @@ def verify_insight(
                     for nc in num_cols:
                         ev = _to_float(ent_row.get(nc))
                         if ev is not None:
-                            candidates.append((ev, f"'{ent_val}' {nc}", True, ent_val))
+                            is_pct_col = any(w in nc.lower() for w in ("pct", "percent", "rate", "share", "ratio", "discount"))
+                            if not is_pct or is_pct_col:
+                                candidates.append((ev, f"'{ent_val}' {nc}", True, ent_val))
                             if is_pct and nc in col_stats and col_stats[nc]["sum"] != 0:
                                 share_pct = (ev / col_stats[nc]["sum"]) * 100.0
                                 candidates.append((share_pct, f"'{ent_val}' share of {nc}", True, ent_val))
 
                 for nc, stats in col_stats.items():
-                    for v in stats["values"]:
-                        candidates.append((v, f"column '{nc}'", False, None))
-                    if stats["sum"] != 0:
-                        candidates.append((stats["sum"], f"total SUM of '{nc}'", False, None))
-                    candidates.append((stats["avg"], f"average of '{nc}'", False, None))
+                    is_pct_col = any(w in nc.lower() for w in ("pct", "percent", "rate", "share", "ratio", "discount"))
+                    if not is_pct or is_pct_col:
+                        for v in stats["values"]:
+                            candidates.append((v, f"column '{nc}'", False, None))
+                        if stats["sum"] != 0:
+                            candidates.append((stats["sum"], f"total SUM of '{nc}'", False, None))
+                        candidates.append((stats["avg"], f"average of '{nc}'", False, None))
 
             # Percentage comparisons across columns/rows (e.g., "47% higher" or "33% share")
             if is_pct:
@@ -500,8 +506,8 @@ def verify_insight(
         badge = f"Contradiction Detected ({contradiction_count} conflict{'s' if contradiction_count > 1 else ''})"
     elif unverified_count > 0:
         verified_rate = round(verified_count / total_claims, 2)
-        is_verified = verified_rate >= 0.70
-        badge = f"{int(verified_rate * 100)}% Verified by Data"
+        is_verified = False
+        badge = f"{int(verified_rate * 100)}% Verified ({unverified_count} unsupported)"
     else:
         verified_rate = 1.0
         is_verified = True

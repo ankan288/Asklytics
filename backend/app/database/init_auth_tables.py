@@ -89,6 +89,22 @@ def init_auth_tables():
         """)
         logger.info(f"✓ conversation_turns table ready in {auth_db_path}")
 
+        # Analytics Sessions Table (persists chat sessions, turns, and structured filter state across restarts)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS analytics_sessions (
+                session_id TEXT PRIMARY KEY,
+                user_id TEXT,
+                datasource_id TEXT NOT NULL DEFAULT 'default',
+                history_json TEXT NOT NULL DEFAULT '[]',
+                state_json TEXT NOT NULL DEFAULT '{}',
+                created_at REAL NOT NULL,
+                last_used REAL NOT NULL,
+                expires_at REAL NOT NULL
+            )
+        """)
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_analytics_sessions_expires ON analytics_sessions(expires_at)")
+        logger.info(f"✓ analytics_sessions table ready in {auth_db_path}")
+
         # Performance Indexes
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_users_email ON users(email)")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_sessions_access_hash ON sessions(access_token_hash)")

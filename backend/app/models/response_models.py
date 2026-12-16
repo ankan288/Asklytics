@@ -46,6 +46,9 @@ class AuditMetadata(BaseModel):
     sanitized_sql: Optional[str] = None
     execution_time_ms: float = 0.0
     rows_scanned: int = 0
+    total_rows_available: int = 0
+    truncated: bool = False
+    row_limit: int = 1000
     is_read_only: bool = True
     confidence_score: float = 0.95
     assumptions: List[str] = []
@@ -73,6 +76,7 @@ class DashboardResponse(BaseModel):
     charts: List[ChartSpec] = []
     insight_summary: str = ""
     data_limitations: Optional[str] = None
+    active_filters: Dict[str, str] = {}
     follow_up_suggestions: List[str] = []
     audit: Optional[AuditMetadata] = None
     clarification: Optional[ClarificationPayload] = None
@@ -87,3 +91,6 @@ class UploadResponse(BaseModel):
     datasource_id: str
     table_name: str
     columns: Dict[str, str] = {}
+    row_count: int = 0
+    warnings: List[str] = []
+    preview_rows: List[Dict[str, Any]] = []

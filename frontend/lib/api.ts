@@ -172,17 +172,82 @@ export async function createSession(datasourceId = "default"): Promise<string> {
 export async function postQuery(
   sessionId: string,
   prompt: string,
-  datasourceId = "default"
+  datasourceId = "default",
+  clearFilters?: string[],
+  offset = 0
 ): Promise<DashboardResponse> {
   return apiFetch<DashboardResponse>("/query", {
     method: "POST",
-    body: JSON.stringify({ session_id: sessionId, prompt, datasource_id: datasourceId }),
+    body: JSON.stringify({
+      session_id: sessionId,
+      prompt,
+      datasource_id: datasourceId,
+      clear_filters: clearFilters,
+      offset,
+    }),
   })
 }
 
-export async function uploadCsv(file: File): Promise<UploadResponse> {
+export async function exportQueryCsv(
+  sessionId: string,
+  sql: string,
+  datasourceId = "default"
+): Promise<void> {
+  const token = authToken || getStoredToken()
+  const headers: Record<string, string> = { "Content-Type": "application/json" }
+  if (token) headers["Authorization"] = `Bearer ${token}`
+  const res = await fetch(`${API_BASE}/query/export`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ session_id: sessionId, sql, datasource_id: datasourceId }),
+  })
+  if (!res.ok) throw new Error(`Export failed (HTTP ${res.status})`)
+  const blob = await res.blob()
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement("a")
+  a.href = url
+  a.download = "asklytics_export.csv"
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  URL.revokeObjectURL(url)
+}
+
+export async function previewCsv(
+  file: File,
+  locale = "auto",
+  typeOverrides?: Record<string, string>
+): Promise<{ schema: Record<string, string>; row_count: number; warnings: string[]; preview_rows: Record<string, unknown>[] }> {
   const form = new FormData()
   form.append("file", file)
+  form.append("locale", locale)
+  if (typeOverrides) form.append("type_overrides", JSON.stringify(typeOverrides))
+
+  const token = authToken || getStoredToken()
+  const headers: Record<string, string> = {}
+  if (token) headers["Authorization"] = `Bearer ${token}`
+
+  const res = await fetch(`${API_BASE}/upload/preview`, {
+    method: "POST",
+    body: form,
+    headers,
+  })
+  if (!res.ok) {
+    const err = await res.text()
+    throw new Error(err || `HTTP ${res.status}`)
+  }
+  return res.json()
+}
+
+export async function uploadCsv(
+  file: File,
+  locale = "auto",
+  typeOverrides?: Record<string, string>
+): Promise<UploadResponse> {
+  const form = new FormData()
+  form.append("file", file)
+  form.append("locale", locale)
+  if (typeOverrides) form.append("type_overrides", JSON.stringify(typeOverrides))
 
   const token = authToken || getStoredToken()
   const headers: Record<string, string> = {}

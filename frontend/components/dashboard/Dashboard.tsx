@@ -2,13 +2,15 @@
 import { motion, type Variants } from "framer-motion";
 import { ChartCard } from "./ChartCard";
 import { AuditDrawer } from "./AuditDrawer";
-import { Lightbulb, Sparkles, AlertTriangle } from "lucide-react";
+import { Lightbulb, Sparkles, AlertTriangle, Filter, X, Download } from "lucide-react";
 import type { DashboardResponse } from "@/lib/types";
 
 interface Props {
   dashboard: DashboardResponse;
   showSQL?: boolean;
   onSuggestionClick?: (q: string) => void;
+  onClearFilter?: (filterKey: string) => void;
+  onExportCsv?: (sql: string) => void;
 }
 
 const fadeUp: Variants = {
@@ -21,9 +23,11 @@ const stagger: Variants = {
   show:   { transition: { staggerChildren: 0.08 } },
 };
 
-export function Dashboard({ dashboard, showSQL = false, onSuggestionClick }: Props) {
+export function Dashboard({ dashboard, showSQL = false, onSuggestionClick, onClearFilter, onExportCsv }: Props) {
   const kpiCharts   = dashboard.charts.filter((c) => c.type === "kpi");
   const otherCharts = dashboard.charts.filter((c) => c.type !== "kpi");
+  const activeFilters = Object.entries(dashboard.active_filters ?? {});
+  const isTruncated = Boolean(dashboard.audit?.truncated);
 
   const kpiGrid =
     kpiCharts.length === 1 ? "grid-cols-1 max-w-xs"
@@ -37,10 +41,58 @@ export function Dashboard({ dashboard, showSQL = false, onSuggestionClick }: Pro
       animate="show"
       className="space-y-6"
     >
-      {/* Title */}
-      <motion.h2 variants={fadeUp} className="text-2xl font-semibold text-white tracking-tight">
-        {dashboard.dashboard_title}
-      </motion.h2>
+      {/* Title & Active Filters */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <motion.h2 variants={fadeUp} className="text-2xl font-semibold text-white tracking-tight">
+          {dashboard.dashboard_title}
+        </motion.h2>
+
+        {dashboard.sql && onExportCsv && (
+          <button
+            onClick={() => onExportCsv(dashboard.sql!)}
+            className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-300 hover:text-white bg-slate-900 hover:bg-slate-800 border border-slate-700 px-3 py-1.5 rounded-lg transition-colors"
+            title="Download full query results as CSV"
+          >
+            <Download size={13} />
+            Export CSV
+          </button>
+        )}
+      </div>
+
+      {/* Active Context Filter Chips */}
+      {activeFilters.length > 0 && (
+        <motion.div variants={fadeUp} className="flex flex-wrap items-center gap-2">
+          <span className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-400">
+            <Filter size={12} className="text-indigo-400" />
+            Active filters:
+          </span>
+          {activeFilters.map(([key, val]) => (
+            <span
+              key={key}
+              className="inline-flex items-center gap-1.5 text-xs bg-indigo-950/60 text-indigo-200 border border-indigo-700/50 rounded-full px-2.5 py-1"
+            >
+              <span className="text-indigo-400 font-medium">{key}:</span> {val}
+              {onClearFilter && (
+                <button
+                  onClick={() => onClearFilter(key)}
+                  className="hover:text-white transition-colors"
+                  title={`Remove ${key} filter`}
+                >
+                  <X size={12} />
+                </button>
+              )}
+            </span>
+          ))}
+          {onClearFilter && activeFilters.length > 1 && (
+            <button
+              onClick={() => onClearFilter("*")}
+              className="text-[11px] text-slate-400 hover:text-white underline ml-1"
+            >
+              Clear all
+            </button>
+          )}
+        </motion.div>
+      )}
 
       {/* Insight banner */}
       {dashboard.insight_summary && (
@@ -53,14 +105,27 @@ export function Dashboard({ dashboard, showSQL = false, onSuggestionClick }: Pro
         </motion.div>
       )}
 
-      {/* Data Limitations & Truncation Notice (never silently cut results) */}
-      {dashboard.data_limitations && (
+      {/* Data Limitations & Partial Preview Warning */}
+      {(dashboard.data_limitations || isTruncated) && (
         <motion.div
           variants={fadeUp}
-          className="flex gap-3 bg-amber-950/40 border border-amber-800/60 rounded-xl p-3.5"
+          className="flex items-start justify-between gap-3 bg-amber-950/40 border border-amber-800/60 rounded-xl p-3.5"
         >
-          <AlertTriangle className="shrink-0 text-amber-400 mt-0.5" size={16} />
-          <p className="text-amber-200 text-xs leading-relaxed">{dashboard.data_limitations}</p>
+          <div className="flex gap-3">
+            <AlertTriangle className="shrink-0 text-amber-400 mt-0.5" size={16} />
+            <p className="text-amber-200 text-xs leading-relaxed">
+              {dashboard.data_limitations ||
+                `Partial preview: showing ${dashboard.audit?.rows_scanned ?? 1000} of ${dashboard.audit?.total_rows_available ?? "many"} rows.`}
+            </p>
+          </div>
+          {isTruncated && dashboard.sql && onExportCsv && (
+            <button
+              onClick={() => onExportCsv(dashboard.sql!)}
+              className="shrink-0 text-[11px] font-semibold text-amber-200 hover:text-white bg-amber-900/50 hover:bg-amber-800/60 border border-amber-700/60 px-2.5 py-1 rounded-md transition-colors"
+            >
+              Full CSV
+            </button>
+          )}
         </motion.div>
       )}
 
@@ -86,7 +151,7 @@ export function Dashboard({ dashboard, showSQL = false, onSuggestionClick }: Pro
         </div>
       )}
 
-      {/* "How I Got This" Audit Drawer (Upgrade #7: Trust, Verification & Telemetry) */}
+      {/* "How I Got This" Audit Drawer */}
       <motion.div variants={fadeUp}>
         <AuditDrawer audit={dashboard.audit} rawSql={dashboard.sql} />
       </motion.div>

@@ -42,6 +42,9 @@ export interface AuditMetadata {
   sanitized_sql?: string;
   execution_time_ms: number;
   rows_scanned: number;
+  total_rows_available?: number;
+  truncated?: boolean;
+  row_limit?: number;
   is_read_only: boolean;
   confidence_score?: number;
   assumptions?: string[];
@@ -69,6 +72,7 @@ export interface DashboardResponse {
   charts: ChartSpec[];
   insight_summary: string;
   data_limitations?: string;
+  active_filters?: Record<string, string>;
   follow_up_suggestions?: string[];
   audit?: AuditMetadata;
   clarification?: ClarificationPayload;
@@ -83,6 +87,9 @@ export interface UploadResponse {
   datasource_id: string;
   table_name: string;
   columns: Record<string, string>;
+  row_count?: number;
+  warnings?: string[];
+  preview_rows?: Record<string, unknown>[];
 }
 
 export interface ChatMessage {

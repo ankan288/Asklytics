@@ -1,6 +1,7 @@
-"""SQL execution and security engine — AST-parsed, whitelisted, read-only connection, timeout guarded."""
+"""SQL execution and security engine — AST-parsed, whitelisted, text-bounded, read-only connection, authorizer & timeout guarded."""
 
 import os
+import re
 import time
 import sqlite3
 import logging
@@ -12,11 +13,17 @@ from app.config import get_settings
 
 logger = logging.getLogger(__name__)
 
-# Maximum allowable rows returned from a single conversational query
+# Maximum allowable rows returned from a single conversational preview query
 MAX_ROW_LIMIT = 1000
+MAX_EXPORT_LIMIT = 50000
 
 # Execution timeout in seconds
 MAX_EXECUTION_TIMEOUT_SECONDS = 5.0
+
+# Strict safety ceilings for SQL text functions to prevent memory/CPU exhaustion
+MAX_SQL_TEXT_OUTPUT_BYTES = 16_384
+MAX_PRINTF_WIDTH = 1_000
+MAX_REPLACE_NESTING = 1
 
 # Prohibited AST node types
 _FORBIDDEN_AST_NODES = (
@@ -30,7 +37,7 @@ _FORBIDDEN_AST_NODES = (
     exp.Pragma,
 )
 
-# Prohibited SQLite functions (DoS vectors, code execution, dangerous primitives)
+# Prohibited SQLite functions (DoS vectors, code execution, unbounded text/blob generators)
 _FORBIDDEN_FUNCTIONS = {
     "load_extension",
     "randomblob",
@@ -48,19 +55,20 @@ DEFAULT_ANALYTICS_TABLES: Set[str] = {"amazon_sales"}
 DENIED_TABLES: Set[str] = {
     "users",
     "sessions",
+    "analytics_sessions",
     "conversations",
     "conversation_turns",
     "sqlite_sequence",
     "sqlite_stat1",
 }
 
+_PRINTF_SPEC_RE = re.compile(r"%[-+ #0]*(\d+|\*)?(?:\.(\d+|\*))?[a-zA-Z]")
+
 
 def get_schema_metadata(datasource_id: str = "default", user_id: Optional[str] = None) -> Tuple[List[str], Dict[str, Set[str]]]:
     """
     Retrieves allowed tables and their respective column names.
     Enforces datasource ownership when user_id is supplied.
-    Returns:
-        (allowed_tables_list, {table_name: set_of_column_names})
     """
     allowed_tables = []
     columns_by_table: Dict[str, Set[str]] = {}
@@ -109,10 +117,69 @@ def get_allowed_tables(datasource_id: str = "default", user_id: Optional[str] = 
     return tables
 
 
+def _get_func_name(func: exp.Expression) -> str:
+    if isinstance(func, exp.Anonymous):
+        return (func.name or func.key or "").lower()
+    if hasattr(func, "sql_name"):
+        try:
+            sn = func.sql_name()
+            if sn:
+                return sn.lower()
+        except Exception:
+            pass
+    return (func.key or "").lower()
+
+
+def _validate_text_function_bounds(parsed: exp.Expression) -> None:
+    """Reject unbounded SQL text functions (printf/format widths > 1000, dynamic '*', nested replace bombs)."""
+    for func in parsed.find_all((exp.Func, exp.Anonymous)):
+        fname = _get_func_name(func)
+
+        if fname in _FORBIDDEN_FUNCTIONS:
+            raise PermissionError(f"Security Alert: Execution of function '{fname}' is forbidden.")
+
+        # Validate printf / format specifiers
+        if fname in ("printf", "format"):
+            args = list(func.args.get("expressions") or [])
+            if not args and hasattr(func, "this") and func.this is not None:
+                args = [func.this]
+            if not args:
+                raise PermissionError(f"Security Alert: Bounded format literal required for '{fname}'.")
+            fmt_arg = args[0]
+            if not isinstance(fmt_arg, exp.Literal) or not fmt_arg.is_string:
+                raise PermissionError(f"Security Alert: '{fname}' requires a static string format literal.")
+            fmt_str = fmt_arg.name
+            for match in _PRINTF_SPEC_RE.finditer(fmt_str):
+                width_s, prec_s = match.group(1), match.group(2)
+                if width_s == "*" or prec_s == "*":
+                    raise PermissionError(f"Security Alert: Unbounded dynamic width '*' in '{fname}' is forbidden.")
+                if width_s and int(width_s) > MAX_PRINTF_WIDTH:
+                    raise PermissionError(
+                        f"Security Alert: '{fname}' width ({width_s}) exceeds safe bound ({MAX_PRINTF_WIDTH})."
+                    )
+                if prec_s and int(prec_s) > MAX_PRINTF_WIDTH:
+                    raise PermissionError(
+                        f"Security Alert: '{fname}' precision ({prec_s}) exceeds safe bound ({MAX_PRINTF_WIDTH})."
+                    )
+
+        # Prevent exponential string expansion from nested replace() or replace(group_concat(...))
+        if fname == "replace":
+            nested_replaces = [
+                n for n in func.find_all((exp.Func, exp.Anonymous))
+                if n is not func and _get_func_name(n) in ("replace", "group_concat", "groupconcat")
+            ]
+            if len(nested_replaces) >= MAX_REPLACE_NESTING:
+                raise PermissionError(
+                    "Security Alert: Nested 'replace' or 'replace(group_concat(...))' is forbidden to prevent unbounded text amplification."
+                )
+
+
 def validate_and_sanitize_sql(
     sql: str,
     datasource_id: str = "default",
     user_id: Optional[str] = None,
+    max_limit: int = MAX_ROW_LIMIT,
+    offset: int = 0,
 ) -> Tuple[str, Dict[str, Any]]:
     """
     Parses and sanitizes SQL query using AST parsing via sqlglot.
@@ -120,10 +187,8 @@ def validate_and_sanitize_sql(
     1. SELECT queries only (rejects INSERT, UPDATE, DELETE, DROP, PRAGMA, ATTACH, etc.)
     2. Allows Common Table Expressions (WITH queries)
     3. Whitelists referenced tables and columns against introspected schema
-    4. Blocks dangerous SQLite functions (load_extension, randomblob, etc.)
-    5. Mandatory LIMIT <= 1000
-    Returns:
-        (sanitized_sql, ast_metadata)
+    4. Blocks dangerous and unbounded SQLite text/blob functions
+    5. Mandatory LIMIT <= max_limit (1000 for dashboard previews) and optional OFFSET
     """
     sql = sql.strip().rstrip(";")
     if not sql:
@@ -134,35 +199,25 @@ def validate_and_sanitize_sql(
     except Exception as e:
         raise ValueError(f"SQL syntax error during AST parsing: {e}")
 
-    # Check for non-SELECT or forbidden AST structures
     if isinstance(parsed, _FORBIDDEN_AST_NODES):
         raise PermissionError(f"Security Alert: Execution of {parsed.key.upper()} statements is forbidden.")
 
-    # Must be Select or Union of Selects (Select handles CTE WITH queries natively)
     is_select = isinstance(parsed, exp.Select) or (
         isinstance(parsed, exp.Union) and all(isinstance(s, exp.Select) for s in parsed.find_all(exp.Select))
     )
     if not is_select:
         raise PermissionError("Security Alert: Only SELECT statements are permitted.")
 
-    # Check for any nested forbidden nodes
     for forbidden_type in _FORBIDDEN_AST_NODES:
         if list(parsed.find_all(forbidden_type)):
             raise PermissionError(f"Security Alert: Nested {forbidden_type.__name__} detected.")
 
-    # Function blocklist check
-    for func in parsed.find_all((exp.Func, exp.Anonymous)):
-        fname = (func.name if hasattr(func, "name") and func.name else func.key).lower()
-        if fname in _FORBIDDEN_FUNCTIONS:
-            raise PermissionError(f"Security Alert: Execution of function '{fname}' is forbidden.")
+    _validate_text_function_bounds(parsed)
 
     # Get allowed schema metadata (owner-checked)
     allowed_tables, columns_by_table = get_schema_metadata(datasource_id, user_id=user_id)
 
-    # Collect CTE aliases (Common Table Expressions defined in WITH clauses)
     cte_names = {cte.alias.lower() for cte in parsed.find_all(exp.CTE) if cte.alias}
-
-    # Table whitelisting and deny-list check (ignore CTE aliases)
     referenced_tables = [table.name.lower() for table in parsed.find_all(exp.Table) if table.name]
     db_tables_accessed = []
 
@@ -180,12 +235,10 @@ def validate_and_sanitize_sql(
                 )
             db_tables_accessed.append(ref_table)
 
-    # Column whitelisting check
     all_allowed_columns: Set[str] = set()
     for t in (db_tables_accessed or allowed_tables):
         all_allowed_columns.update(columns_by_table.get(t, set()))
 
-    # Collect column aliases defined via AS
     defined_aliases = {alias.alias.lower() for alias in parsed.find_all(exp.Alias) if alias.alias}
 
     if all_allowed_columns:
@@ -200,24 +253,26 @@ def validate_and_sanitize_sql(
                     f"Security Alert: Column '{col_node.name}' does not exist in allowed tables ({', '.join(all_allowed_columns)})."
                 )
 
-    # Enforce LIMIT <= 1000 and record truncation metadata
     limit_node = parsed.args.get("limit")
     limit_was_clamped = False
-    effective_limit = MAX_ROW_LIMIT
+    effective_limit = max_limit
     if limit_node is None:
-        parsed = parsed.limit(MAX_ROW_LIMIT)
+        parsed = parsed.limit(max_limit)
         limit_was_clamped = True
     else:
         try:
             current_limit = int(limit_node.expression.this)
-            if current_limit > MAX_ROW_LIMIT or current_limit < 1:
-                parsed = parsed.limit(MAX_ROW_LIMIT)
+            if current_limit > max_limit or current_limit < 1:
+                parsed = parsed.limit(max_limit)
                 limit_was_clamped = True
             else:
                 effective_limit = current_limit
         except Exception:
-            parsed = parsed.limit(MAX_ROW_LIMIT)
+            parsed = parsed.limit(max_limit)
             limit_was_clamped = True
+
+    if offset and offset > 0:
+        parsed = parsed.offset(int(offset))
 
     sanitized_sql = parsed.sql(dialect="sqlite")
 
@@ -229,12 +284,132 @@ def validate_and_sanitize_sql(
         "has_with_cte": bool(cte_names),
         "limit_applied": effective_limit,
         "limit_was_clamped": limit_was_clamped,
+        "offset_applied": int(offset) if offset and offset > 0 else 0,
     }
 
     return sanitized_sql, ast_metadata
 
 
-def execute_query(sql: str, datasource_id: str = "default", user_id: Optional[str] = None) -> List[Dict[str, Any]]:
+def _install_bounded_text_functions(conn: sqlite3.Connection, error_holder: Dict[str, Optional[str]]) -> None:
+    """Install C-runtime SQLite UDF bounds for text-generating functions so oversized outputs abort immediately."""
+
+    def _check_len(s: str, fn_name: str) -> str:
+        if len(s) > MAX_SQL_TEXT_OUTPUT_BYTES:
+            msg = f"Security Alert: '{fn_name}' output exceeded maximum safe bound ({MAX_SQL_TEXT_OUTPUT_BYTES:,} characters)."
+            error_holder["msg"] = msg
+            raise ValueError(msg)
+        return s
+
+    def _safe_replace(src: Any, old: Any, new: Any) -> Optional[str]:
+        if src is None:
+            return None
+        s_src, s_old, s_new = str(src), str(old or ""), str(new or "")
+        if s_old:
+            occurrences = s_src.count(s_old)
+            est_len = len(s_src) + occurrences * (len(s_new) - len(s_old))
+            if est_len > MAX_SQL_TEXT_OUTPUT_BYTES:
+                msg = f"Security Alert: 'replace' output would exceed safe bound ({MAX_SQL_TEXT_OUTPUT_BYTES:,} characters)."
+                error_holder["msg"] = msg
+                raise ValueError(msg)
+        return _check_len(s_src.replace(s_old, s_new), "replace")
+
+    class _SafeGroupConcat:
+        def __init__(self):
+            self.parts: List[str] = []
+            self.total_len = 0
+            self.sep = ","
+
+        def step(self, val: Any, *extra: Any) -> None:
+            if extra and extra[0] is not None:
+                self.sep = str(extra[0])
+            if val is None:
+                return
+            s = str(val)
+            add_len = len(s) + (len(self.sep) if self.parts else 0)
+            if self.total_len + add_len > MAX_SQL_TEXT_OUTPUT_BYTES:
+                msg = f"Security Alert: 'group_concat' output exceeded safe bound ({MAX_SQL_TEXT_OUTPUT_BYTES:,} characters)."
+                error_holder["msg"] = msg
+                raise ValueError(msg)
+            self.parts.append(s)
+            self.total_len += add_len
+
+        def finalize(self) -> Optional[str]:
+            if not self.parts:
+                return None
+            return self.sep.join(self.parts)
+
+    def _safe_printf(fmt: Any, *args: Any) -> Optional[str]:
+        if fmt is None:
+            return None
+        fmt_str = str(fmt)
+        for match in _PRINTF_SPEC_RE.finditer(fmt_str):
+            w, p = match.group(1), match.group(2)
+            if (w and (w == "*" or int(w) > MAX_PRINTF_WIDTH)) or (p and (p == "*" or int(p) > MAX_PRINTF_WIDTH)):
+                msg = f"Security Alert: 'printf' width/precision exceeds safe bound ({MAX_PRINTF_WIDTH})."
+                error_holder["msg"] = msg
+                raise ValueError(msg)
+        # Convert %s/%d/%f formatting conservatively
+        arg_idx = 0
+        out_parts: List[str] = []
+        pos = 0
+        for m in re.finditer(r"%%|%[-+ #0]*(\d+)?(?:\.(\d+))?([a-zA-Z])", fmt_str):
+            out_parts.append(fmt_str[pos:m.start()])
+            pos = m.end()
+            token = m.group(0)
+            if token == "%%":
+                out_parts.append("%")
+                continue
+            val = args[arg_idx] if arg_idx < len(args) else ""
+            arg_idx += 1
+            width = int(m.group(1)) if m.group(1) else None
+            prec = int(m.group(2)) if m.group(2) else None
+            conv = m.group(3)
+            if conv in ("d", "i", "u"):
+                formatted = str(int(val or 0))
+                if width:
+                    formatted = formatted.rjust(width, "0" if "0" in token[:3] else " ")
+            elif conv in ("f", "F"):
+                p_digits = prec if prec is not None else 6
+                formatted = f"{float(val or 0):.{p_digits}f}"
+                if width:
+                    formatted = formatted.rjust(width, " ")
+            else:
+                s_val = "" if val is None else str(val)
+                if prec is not None:
+                    s_val = s_val[:prec]
+                formatted = s_val.rjust(width, " ") if width else s_val
+            out_parts.append(formatted)
+        out_parts.append(fmt_str[pos:])
+        return _check_len("".join(out_parts), "printf")
+
+    conn.create_function("replace", 3, _safe_replace)
+    conn.create_function("printf", -1, _safe_printf)
+    conn.create_function("format", -1, _safe_printf)
+    conn.create_aggregate("group_concat", -1, _SafeGroupConcat)
+
+
+def _open_analytics_conn(datasource_id: str, user_id: Optional[str]) -> Tuple[sqlite3.Connection, bool]:
+    if datasource_id == "default":
+        db_path = os.path.abspath(get_settings().db_path)
+        if not os.path.exists(db_path):
+            return get_file_connection(db_path), True
+        try:
+            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, check_same_thread=False)
+            return conn, True
+        except Exception as e:
+            logger.warning(f"Failed to open URI read-only connection ({e}), using standard connection.")
+            return get_file_connection(db_path), True
+    conn = get_inmemory(datasource_id, user_id=user_id)
+    if conn is None:
+        raise ValueError(f"Unknown datasource: {datasource_id}")
+    return conn, False
+
+
+def execute_query(
+    sql: str,
+    datasource_id: str = "default",
+    user_id: Optional[str] = None,
+) -> List[Dict[str, Any]]:
     """Legacy wrapper for backwards-compatibility returning only row dictionaries."""
     rows, _ = execute_query_with_telemetry(sql, datasource_id, user_id=user_id)
     return rows
@@ -244,56 +419,38 @@ def execute_query_with_telemetry(
     sql: str,
     datasource_id: str = "default",
     user_id: Optional[str] = None,
+    max_limit: int = MAX_ROW_LIMIT,
+    offset: int = 0,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """
-    Validates SQL via AST, checks datasource ownership, executes on a read-only SQLite
-    connection with SQLITE_DENY authorizer, enforces 5.0s timeout, detects truncation,
-    and captures execution metrics.
+    Validates SQL via AST + text bounds, checks datasource ownership, executes on a read-only
+    SQLite connection with SQLITE_DENY authorizer & bounded UDFs, enforces 5.0s timeout,
+    computes exact full-dataset row count on truncation, and captures execution metrics.
     """
     if user_id is not None:
         assert_datasource_access(datasource_id, user_id)
 
-    sanitized_sql, ast_metadata = validate_and_sanitize_sql(sql, datasource_id, user_id=user_id)
+    sanitized_sql, ast_metadata = validate_and_sanitize_sql(
+        sql, datasource_id, user_id=user_id, max_limit=max_limit, offset=offset
+    )
 
     # Probe LIMIT + 1 when safety ceiling is active so truncation is never silent
-    exec_sql = sanitized_sql
-    if ast_metadata.get("limit_applied") == MAX_ROW_LIMIT:
-        try:
-            exec_sql = sqlglot.parse_one(sanitized_sql, read="sqlite").limit(MAX_ROW_LIMIT + 1).sql(dialect="sqlite")
-        except Exception:
-            exec_sql = sanitized_sql
+    effective_limit = ast_metadata.get("limit_applied", max_limit)
+    parsed_for_probe = sqlglot.parse_one(sanitized_sql, read="sqlite")
+    if effective_limit == max_limit and offset == 0:
+        exec_sql = parsed_for_probe.copy().limit(max_limit + 1).sql(dialect="sqlite")
+    else:
+        exec_sql = sanitized_sql
 
     start_time = time.perf_counter()
-    should_close = False
+    conn, should_close = _open_analytics_conn(datasource_id, user_id)
 
-    if datasource_id == "default":
-        db_path = os.path.abspath(get_settings().db_path)
-        if not os.path.exists(db_path):
-            conn = get_file_connection(db_path)
-            should_close = True
-        else:
-            try:
-                # Kernel-level read-only connection
-                conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, check_same_thread=False)
-                should_close = True
-            except Exception as e:
-                logger.warning(f"Failed to open URI read-only connection ({e}), using standard connection.")
-                conn = get_file_connection(db_path)
-                should_close = True
-    else:
-        conn = get_inmemory(datasource_id, user_id=user_id)
-        if conn is None:
-            raise ValueError(f"Unknown datasource: {datasource_id}")
-        should_close = False
-
-    # 5.0-second execution timeout guard
     exec_start = time.time()
     def _progress_timeout():
         if time.time() - exec_start > MAX_EXECUTION_TIMEOUT_SECONDS:
-            return 1  # non-zero aborts the query
+            return 1
         return 0
 
-    # Engine-level SQLite Authorizer backstop (defense-in-depth against parser bypass)
     allowed_tables, _ = get_schema_metadata(datasource_id, user_id=user_id)
     allowed_set = {t.lower() for t in allowed_tables}
 
@@ -305,27 +462,57 @@ def execute_query_with_telemetry(
                 return sqlite3.SQLITE_DENY
         return sqlite3.SQLITE_OK
 
+    udf_error: Dict[str, Optional[str]] = {"msg": None}
+
     try:
+        _install_bounded_text_functions(conn, udf_error)
         conn.set_authorizer(_authorizer_callback)
         conn.set_progress_handler(_progress_timeout, 1000)
         conn.row_factory = sqlite3.Row
+
         cur = conn.execute(exec_sql)
         raw_rows = [dict(r) for r in cur.fetchall()]
-        truncated = len(raw_rows) > MAX_ROW_LIMIT
-        rows = raw_rows[:MAX_ROW_LIMIT] if truncated else raw_rows
+        truncated = (offset == 0 and len(raw_rows) > max_limit) or offset > 0
+        rows = raw_rows[:max_limit] if len(raw_rows) > max_limit else raw_rows
+
+        # Verify no individual text cell exceeds safe ceiling
+        for row in rows:
+            for val in row.values():
+                if isinstance(val, str) and len(val) > MAX_SQL_TEXT_OUTPUT_BYTES:
+                    raise PermissionError(
+                        f"Security Alert: Query cell text length ({len(val):,}) exceeded safe bound ({MAX_SQL_TEXT_OUTPUT_BYTES:,})."
+                    )
+
+        total_rows_available = len(rows)
+        if truncated:
+            # Calculate exact full matching row count so preview limits never hide true totals
+            base_no_limit = sqlglot.parse_one(sanitized_sql, read="sqlite")
+            base_no_limit.set("limit", None)
+            base_no_limit.set("offset", None)
+            count_sql = f"SELECT COUNT(*) AS cnt FROM ({base_no_limit.sql(dialect='sqlite')}) AS _cnt_sub"
+            cnt_row = conn.execute(count_sql).fetchone()
+            total_rows_available = int(cnt_row["cnt"]) if cnt_row else len(rows)
+            truncated = total_rows_available > (offset + len(rows)) or offset > 0
+
         elapsed_ms = round((time.perf_counter() - start_time) * 1000, 2)
 
         telemetry = {
             "sanitized_sql": sanitized_sql,
             "execution_time_ms": elapsed_ms,
             "rows_scanned": len(rows),
+            "total_rows_available": total_rows_available,
             "truncated": truncated,
-            "row_limit": MAX_ROW_LIMIT,
+            "row_limit": max_limit,
+            "offset": offset,
             "is_read_only": True,
             "ast_metadata": ast_metadata,
         }
         return rows, telemetry
+    except PermissionError:
+        raise
     except sqlite3.OperationalError as e:
+        if udf_error.get("msg"):
+            raise PermissionError(udf_error["msg"])
         if time.time() - exec_start >= MAX_EXECUTION_TIMEOUT_SECONDS:
             raise TimeoutError(f"Query execution timed out (exceeded {MAX_EXECUTION_TIMEOUT_SECONDS}s limit).")
         raise ValueError(f"SQL execution error: {e}")
@@ -335,6 +522,60 @@ def execute_query_with_telemetry(
         try:
             conn.set_authorizer(lambda *args: sqlite3.SQLITE_OK)
             conn.set_progress_handler(None, 0)
+        except Exception:
+            pass
+        if should_close:
+            conn.close()
+
+
+def compute_exact_kpi_totals(
+    sql: str,
+    kpi_columns: List[str],
+    datasource_id: str = "default",
+    user_id: Optional[str] = None,
+) -> Dict[str, float]:
+    """
+    Separate preview limits from headline KPI calculations:
+    Computes SUM over the complete unclamped result set so 1,000-row previews never alter totals.
+    """
+    if not kpi_columns:
+        return {}
+    if user_id is not None:
+        assert_datasource_access(datasource_id, user_id)
+
+    sanitized_sql, _ = validate_and_sanitize_sql(sql, datasource_id, user_id=user_id)
+    base_no_limit = sqlglot.parse_one(sanitized_sql, read="sqlite")
+    base_no_limit.set("limit", None)
+    base_no_limit.set("offset", None)
+
+    safe_cols = [c for c in kpi_columns if re.match(r"^[a-zA-Z_][a-zA-Z0-9_]*$", c)]
+    if not safe_cols:
+        return {}
+
+    agg_exprs = ", ".join(f'SUM("{c}") AS "{c}"' for c in safe_cols)
+    agg_sql = f"SELECT {agg_exprs} FROM ({base_no_limit.sql(dialect='sqlite')}) AS _kpi_sub"
+
+    conn, should_close = _open_analytics_conn(datasource_id, user_id)
+    allowed_tables, _ = get_schema_metadata(datasource_id, user_id=user_id)
+    allowed_set = {t.lower() for t in allowed_tables}
+
+    def _auth_cb(action, arg1, arg2, dbname, source):
+        if action == sqlite3.SQLITE_READ:
+            tname = (arg1 or "").lower()
+            if tname and (tname not in allowed_set or tname in DENIED_TABLES):
+                return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    try:
+        conn.set_authorizer(_auth_cb)
+        conn.row_factory = sqlite3.Row
+        row = conn.execute(agg_sql).fetchone()
+        if not row:
+            return {}
+        return {c: round(float(row[c]), 2) for c in safe_cols if row[c] is not None}
+    finally:
+        try:
+            conn.set_authorizer(lambda *args: sqlite3.SQLITE_OK)
         except Exception:
             pass
         if should_close:
