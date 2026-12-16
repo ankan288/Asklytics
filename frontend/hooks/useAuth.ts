@@ -163,21 +163,19 @@ export function useAuth() {
   const logout = useCallback(async () => {
     try {
       setError(null)
+      await logoutApi()
+    } catch (err: any) {
+      console.error('Logout error:', err)
+    } finally {
       setUser(null)
       setAccessToken(null)
       setRefreshToken(null)
       setAuthToken(null)
-      logoutApi()
-
       if (typeof window !== 'undefined') {
         localStorage.removeItem('asklytics_token')
         localStorage.removeItem('asklytics_refresh_token')
         localStorage.removeItem('asklytics_user')
       }
-
-      router.push('/login')
-    } catch (err: any) {
-      console.error('Logout error:', err)
       router.push('/login')
     }
   }, [router])

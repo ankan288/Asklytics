@@ -122,25 +122,17 @@ export default function DashboardPage() {
             },
           ]);
 
-          // TODO: Enable conversation saving once Supabase is properly configured
-          // Save conversation turn if authenticated
-          /*
+          // Persist conversation and turn to backend database
           if (isAuthenticated) {
-            console.log("DEBUG: User is authenticated, saving conversation...");
             try {
-              // Create conversation on first query
               if (!conversationIdRef.current) {
-                console.log("DEBUG: Creating new conversation...");
                 const conversation = await createConversation(
                   result.dashboard_title || prompt.slice(0, 50),
                   datasourceId
                 );
-                console.log("DEBUG: Conversation created:", conversation);
                 conversationIdRef.current = conversation.id;
               }
 
-              // Save the turn
-              console.log("DEBUG: Adding conversation turn...");
               await addConversationTurn(
                 conversationIdRef.current,
                 prompt,
@@ -149,15 +141,10 @@ export default function DashboardPage() {
                 result.insight_summary,
                 result.data_limitations
               );
-              console.log("DEBUG: Turn saved successfully");
             } catch (saveErr) {
-              console.error("DEBUG: Failed to save conversation:", saveErr);
-              // Don't show error to user - conversation saving is optional
+              console.warn("Conversation history persistence failed:", saveErr);
             }
-          } else {
-            console.log("DEBUG: User is NOT authenticated, skipping conversation save");
           }
-          */
         }
       } catch (e: unknown) {
         const msg =

@@ -6,7 +6,7 @@ import sqlite3
 import json
 import logging
 from typing import Set, Optional
-from app.database.connection import get_file_connection, get_inmemory
+from app.database.connection import get_file_connection, open_datasource_connection
 from app.config import get_settings
 
 logger = logging.getLogger(__name__)
@@ -28,10 +28,10 @@ DENIED_TABLES: Set[str] = {
 def _get_conn(datasource_id: str, user_id: Optional[str] = None) -> tuple:
     if datasource_id == "default":
         return get_file_connection(get_settings().db_path), True
-    conn = get_inmemory(datasource_id, user_id=user_id)
+    conn, should_close = open_datasource_connection(datasource_id, user_id=user_id)
     if conn is None:
         raise ValueError(f"Unknown datasource: {datasource_id}")
-    return conn, False
+    return conn, should_close
 
 
 def get_compact_schema(datasource_id: str = "default", user_id: Optional[str] = None) -> str:

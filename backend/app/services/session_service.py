@@ -183,6 +183,26 @@ def delete_session(session_id: str, user_id: Optional[str] = None) -> bool:
         conn.close()
 
 
+def rebind_session_datasource(session_id: str, datasource_id: str, user_id: Optional[str] = None) -> None:
+    """Explicitly switch a session's bound datasource while resetting incompatible history and state."""
+    if user_id is not None:
+        assert_session_owner(session_id, user_id)
+    now = time.time()
+    conn = _get_conn()
+    try:
+        conn.execute(
+            """
+            UPDATE analytics_sessions
+            SET datasource_id = ?, history_json = '[]', state_json = '{}', last_used = ?, expires_at = ?
+            WHERE session_id = ?
+            """,
+            (datasource_id, now, now + SESSION_TTL, session_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def _cleanup_expired() -> None:
     now = time.time()
     conn = _get_conn()

@@ -2,9 +2,10 @@ import logging
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from app.config import get_settings
+from app.config import get_settings, validate_security_config
 from app.database.sample_db import seed_database
 from app.database.init_auth_tables import init_auth_tables
+from app.database.connection import init_postgres_pool
 from app.routers import session, query, upload, auth, conversation, admin
 from app.middleware.auth import AuthMiddleware
 from app.middleware.rate_limiter import RateLimitMiddleware
@@ -16,9 +17,12 @@ logger = logging.getLogger(__name__)
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     settings = get_settings()
+    validate_security_config(settings)
     logger.info("Starting up — initializing databases...")
     seed_database(settings.db_path)
     init_auth_tables()
+    if settings.use_postgres:
+        init_postgres_pool()
     logger.info("✅ All databases ready.")
     yield
 

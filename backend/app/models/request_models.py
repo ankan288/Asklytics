@@ -22,6 +22,7 @@ class QueryRequest(BaseModel):
     skip_disambiguation: bool = False
     offset: int = Field(0, ge=0, le=100000, description="Row pagination offset")
     clear_filters: Optional[List[str]] = Field(None, description="Explicit filter keys to clear before executing query")
+    switch_datasource: bool = Field(False, description="Allow rebinding session to a new datasource (resets history)")
 
     @field_validator("prompt")
     @classmethod

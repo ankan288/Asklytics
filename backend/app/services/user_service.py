@@ -1,13 +1,14 @@
 """
 User service - Identity and session management with dedicated auth database.
-Stores only SHA-256 hashes of bearer credentials and manages revocation.
+Stores only SHA-256 hashes of bearer credentials, handles refresh token rotation,
+legacy password rehashing, and fail-closed revocation enforcement.
 """
 import sqlite3
 import uuid
 import logging
 import hashlib
 from datetime import datetime, timedelta
-from typing import Dict, Optional, List
+from typing import Dict, Optional, List, Any
 from app.config import get_settings
 from app.services.auth_service import AuthService
 
@@ -15,7 +16,7 @@ logger = logging.getLogger(__name__)
 
 
 class UserService:
-    """Handles user CRUD and session operations with dedicated auth database."""
+    """Handles user CRUD and fail-closed session operations with dedicated auth database."""
 
     def __init__(self):
         self.settings = get_settings()
@@ -48,8 +49,19 @@ class UserService:
         finally:
             conn.close()
 
+    def update_password_hash(self, user_id: str, new_hashed_password: str) -> None:
+        """Upgrade legacy password hash to bcrypt upon successful login."""
+        conn = self._get_connection()
+        try:
+            conn.execute(
+                "UPDATE users SET hashed_password = ? WHERE user_id = ?",
+                (new_hashed_password, user_id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
     def get_user_by_email(self, email: str) -> Optional[Dict]:
-        """Get user by email address."""
         conn = self._get_connection()
         try:
             cursor = conn.cursor()
@@ -63,7 +75,6 @@ class UserService:
             conn.close()
 
     def get_user_by_id(self, user_id: str) -> Optional[Dict]:
-        """Get user by user_id."""
         conn = self._get_connection()
         try:
             cursor = conn.cursor()
@@ -77,7 +88,6 @@ class UserService:
             conn.close()
 
     def update_last_login(self, user_id: str) -> None:
-        """Update user's last login timestamp."""
         conn = self._get_connection()
         try:
             cursor = conn.cursor()
@@ -91,7 +101,6 @@ class UserService:
             conn.close()
 
     def list_users(self, limit: int = 50) -> List[Dict]:
-        """List registered users without sensitive password hashes."""
         conn = self._get_connection()
         try:
             cursor = conn.cursor()
@@ -109,7 +118,6 @@ class UserService:
             conn.close()
 
     def update_user_role(self, user_id: str, new_role: str) -> bool:
-        """Update user role (e.g. 'user' or 'admin')."""
         if new_role not in ["user", "admin"]:
             raise ValueError("Role must be 'user' or 'admin'")
 
@@ -124,21 +132,19 @@ class UserService:
         finally:
             conn.close()
 
-    def create_session(self, user_id: str) -> Dict[str, str]:
+    def create_session(self, user_id: str) -> Dict[str, Any]:
         """
-        Create session with JWT tokens.
+        Create session with sid-bound JWT tokens.
         Stores SHA-256 hashes of tokens rather than raw bearer tokens.
         """
         try:
-            tokens = AuthService.create_tokens(user_id)
+            session_id = str(uuid.uuid4())
+            tokens = AuthService.create_tokens(user_id, session_id=session_id)
 
             conn = self._get_connection()
             cursor = conn.cursor()
 
-            session_id = str(uuid.uuid4())
-            expires_at = datetime.utcnow() + timedelta(days=7)
-
-            # SHA-256 hash tokens before storage
+            expires_at = datetime.utcnow() + timedelta(days=self.settings.jwt_refresh_token_expire_days)
             access_hash = hashlib.sha256(tokens["access_token"].encode()).hexdigest()
             refresh_hash = hashlib.sha256(tokens["refresh_token"].encode()).hexdigest()
 
@@ -162,42 +168,123 @@ class UserService:
             logger.error(f"Error creating session: {e}")
             raise ValueError("Failed to create session")
 
-    def revoke_session(self, token: str) -> bool:
-        """Revoke a session by token hash on logout."""
-        if not token:
+    def rotate_refresh_session(self, refresh_token: str) -> Optional[Dict[str, Any]]:
+        """
+        Validate that refresh_token exists in sessions, is unrevoked, and is unexpired,
+        then rotate both access and refresh tokens atomically so old tokens cannot be reused.
+        """
+        if not refresh_token:
+            return None
+        refresh_hash = hashlib.sha256(refresh_token.strip().encode()).hexdigest()
+        conn = self._get_connection()
+        try:
+            row = conn.execute(
+                "SELECT session_id, user_id, expires_at, revoked_at FROM sessions WHERE refresh_token_hash = ?",
+                (refresh_hash,),
+            ).fetchone()
+            if not row:
+                logger.warning("Refresh rejected: unknown or already-rotated refresh token")
+                return None
+            if row["revoked_at"] is not None:
+                logger.warning("Refresh rejected: session has been revoked")
+                return None
+            if datetime.fromisoformat(row["expires_at"]) <= datetime.utcnow():
+                logger.warning("Refresh rejected: session expired")
+                return None
+
+            session_id = row["session_id"]
+            user_id = row["user_id"]
+            new_tokens = AuthService.create_tokens(user_id, session_id=session_id)
+            new_access_hash = hashlib.sha256(new_tokens["access_token"].encode()).hexdigest()
+            new_refresh_hash = hashlib.sha256(new_tokens["refresh_token"].encode()).hexdigest()
+            new_expires_at = datetime.utcnow() + timedelta(days=self.settings.jwt_refresh_token_expire_days)
+
+            conn.execute(
+                """
+                UPDATE sessions
+                SET access_token_hash = ?, refresh_token_hash = ?, expires_at = ?
+                WHERE session_id = ? AND refresh_token_hash = ?
+                """,
+                (new_access_hash, new_refresh_hash, new_expires_at.isoformat(), session_id, refresh_hash),
+            )
+            conn.commit()
+            return new_tokens
+        except Exception as e:
+            logger.error(f"Error rotating refresh session (fail-closed): {e}")
+            return None
+        finally:
+            conn.close()
+
+    def revoke_session(self, token: str, session_id: Optional[str] = None) -> bool:
+        """Revoke active session by token hash or session_id on logout."""
+        if not token and not session_id:
             return False
-        token_hash = hashlib.sha256(token.strip().encode()).hexdigest()
+        token_hash = hashlib.sha256(token.strip().encode()).hexdigest() if token else ""
         conn = self._get_connection()
         try:
             cursor = conn.cursor()
-            cursor.execute("""
-                UPDATE sessions
-                SET revoked_at = ?
-                WHERE access_token_hash = ? OR refresh_token_hash = ?
-            """, (datetime.utcnow().isoformat(), token_hash, token_hash))
+            if session_id:
+                cursor.execute("""
+                    UPDATE sessions
+                    SET revoked_at = ?
+                    WHERE session_id = ? OR access_token_hash = ? OR refresh_token_hash = ?
+                """, (datetime.utcnow().isoformat(), session_id, token_hash, token_hash))
+            else:
+                cursor.execute("""
+                    UPDATE sessions
+                    SET revoked_at = ?
+                    WHERE access_token_hash = ? OR refresh_token_hash = ?
+                """, (datetime.utcnow().isoformat(), token_hash, token_hash))
             conn.commit()
             return cursor.rowcount > 0
         finally:
             conn.close()
 
-    def is_session_revoked(self, token: str) -> bool:
-        """Check if session for token has been revoked."""
+    def is_session_revoked(self, token: str, session_id: Optional[str] = None) -> bool:
+        """
+        Fail-closed revocation check:
+        - Returns True on ANY database error.
+        - If session_id ('sid') is bound in the JWT, the session MUST exist, be unrevoked,
+          be unexpired, and match the current access_token_hash (blocking post-logout or pre-rotation tokens).
+        """
         if not token:
             return True
         token_hash = hashlib.sha256(token.strip().encode()).hexdigest()
-        conn = self._get_connection()
+        conn = None
         try:
+            conn = self._get_connection()
             cursor = conn.cursor()
-            cursor.execute("""
+            if session_id:
+                row = cursor.execute(
+                    "SELECT access_token_hash, expires_at, revoked_at FROM sessions WHERE session_id = ?",
+                    (session_id,),
+                ).fetchone()
+                if not row:
+                    return True  # Unknown sid -> reject (fail closed)
+                if row["revoked_at"] is not None:
+                    return True
+                if row["access_token_hash"] != token_hash:
+                    return True  # Stale pre-rotation access token -> reject
+                if datetime.fromisoformat(row["expires_at"]) <= datetime.utcnow():
+                    return True
+                return False
+
+            row = cursor.execute(
+                """
                 SELECT revoked_at FROM sessions
                 WHERE access_token_hash = ? OR refresh_token_hash = ?
-            """, (token_hash, token_hash))
-            row = cursor.fetchone()
+                """,
+                (token_hash, token_hash),
+            ).fetchone()
             if not row:
-                return False  # If session not tracked in local DB, rely on JWT exp
+                return False
             return row["revoked_at"] is not None
         except Exception as e:
-            logger.warning(f"Error checking token revocation: {e}")
-            return False
+            logger.error(f"Error checking token revocation (failing closed): {e}")
+            return True  # Fail CLOSED on DB/connection errors
         finally:
-            conn.close()
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass

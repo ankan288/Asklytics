@@ -1,9 +1,9 @@
 import sqlite3
 import os
-from typing import Optional, Union, Any
+import logging
+from typing import Optional
 from contextlib import contextmanager
 
-# For PostgreSQL support in production
 try:
     import psycopg2
     import psycopg2.extras
@@ -14,51 +14,43 @@ except ImportError:
 
 from app.config import get_settings
 
-# Registry for in-memory connections (uploaded CSVs) and their owning user_ids
+logger = logging.getLogger(__name__)
+
+# Process-local cache of connections; authoritative metadata lives in auth.db uploaded_datasources
 _inmemory: dict[str, sqlite3.Connection] = {}
 _inmemory_owners: dict[str, Optional[str]] = {}
 
-# PostgreSQL connection pool for production
-_postgres_pool: Optional[SimpleConnectionPool] = None
+_postgres_pool: Optional["SimpleConnectionPool"] = None
 
 
 def init_postgres_pool():
-    """Initialize PostgreSQL connection pool for production"""
+    """Initialize PostgreSQL connection pool when USE_POSTGRES=true."""
     global _postgres_pool
     settings = get_settings()
 
-    if not settings.postgres_url or not POSTGRES_AVAILABLE:
+    if not settings.use_postgres:
         return
+    if not settings.postgres_url:
+        raise RuntimeError("POSTGRES_URL must be configured when USE_POSTGRES=true.")
+    if not POSTGRES_AVAILABLE:
+        raise RuntimeError("psycopg2 is required when USE_POSTGRES=true.")
 
-    try:
-        _postgres_pool = SimpleConnectionPool(
-            1, 10,  # min=1, max=10 connections
-            settings.postgres_url
-        )
-        print("✅ PostgreSQL connection pool initialized")
-    except Exception as e:
-        print(f"❌ Failed to initialize PostgreSQL pool: {e}")
-        _postgres_pool = None
+    _postgres_pool = SimpleConnectionPool(1, 10, settings.postgres_url)
+    logger.info("✅ PostgreSQL connection pool initialized")
 
 
 @contextmanager
 def get_database_connection():
-    """
-    Get appropriate database connection based on environment
-    - Production: PostgreSQL (Supabase)
-    - Development: SQLite (local file)
-    """
+    """Get appropriate analytics database connection based on environment."""
     settings = get_settings()
 
     if settings.use_postgres and _postgres_pool:
-        # Production PostgreSQL connection
         conn = _postgres_pool.getconn()
         try:
             yield conn
         finally:
             _postgres_pool.putconn(conn)
     else:
-        # Development SQLite connection
         conn = sqlite3.connect(settings.db_path, check_same_thread=False)
         conn.row_factory = sqlite3.Row
         try:
@@ -68,21 +60,41 @@ def get_database_connection():
 
 
 def get_file_connection(db_path: str) -> sqlite3.Connection:
-    """Legacy SQLite connection for local development"""
     conn = sqlite3.connect(db_path, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     return conn
 
 
 def get_postgres_connection():
-    """Get PostgreSQL connection for production queries"""
     settings = get_settings()
     if not settings.postgres_url or not POSTGRES_AVAILABLE:
         raise Exception("PostgreSQL not configured or psycopg2 not installed")
-
     conn = psycopg2.connect(settings.postgres_url)
     conn.autocommit = True
     return conn
+
+
+def _lookup_persisted_datasource(datasource_id: str) -> Optional[dict]:
+    """Look up persisted uploaded datasource metadata from shared auth.db."""
+    auth_db = getattr(get_settings(), "auth_db_path", "./auth.db") or "./auth.db"
+    if not os.path.exists(auth_db):
+        return None
+    conn = sqlite3.connect(auth_db)
+    conn.row_factory = sqlite3.Row
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='uploaded_datasources'"
+        )
+        if not cur.fetchone():
+            return None
+        row = cur.execute(
+            "SELECT * FROM uploaded_datasources WHERE datasource_id = ?",
+            (datasource_id,),
+        ).fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
 
 
 def register_inmemory(
@@ -90,42 +102,76 @@ def register_inmemory(
     conn: sqlite3.Connection,
     owner_id: Optional[str] = None,
 ) -> None:
-    """Register in-memory SQLite connection bound to its uploading owner_id."""
+    """Register connection in local cache bound to owner_id."""
     _inmemory[datasource_id] = conn
     _inmemory_owners[datasource_id] = owner_id
 
 
 def get_datasource_owner(datasource_id: str) -> Optional[str]:
-    """Return owner user_id for a registered in-memory datasource."""
-    return _inmemory_owners.get(datasource_id)
+    if datasource_id in _inmemory_owners:
+        return _inmemory_owners.get(datasource_id)
+    meta = _lookup_persisted_datasource(datasource_id)
+    return meta.get("owner_user_id") if meta else None
 
 
 def assert_datasource_access(datasource_id: str, user_id: Optional[str]) -> None:
     """
-    Enforce strict tenant/owner isolation on uploaded datasources.
-    The 'default' demo datasource is accessible to any authenticated user.
-    Custom uploaded datasources can ONLY be accessed by their owner.
+    Enforce strict tenant/owner isolation on uploaded datasources across all workers & restarts.
     """
     if datasource_id == "default":
         return
-    if datasource_id not in _inmemory:
-        return  # Unknown datasource handled downstream as ValueError/404
-    owner_id = _inmemory_owners.get(datasource_id)
+
+    meta = _lookup_persisted_datasource(datasource_id)
+    if datasource_id not in _inmemory and meta is None:
+        return  # Unknown datasource handled downstream as 404/ValueError
+
+    owner_id = meta.get("owner_user_id") if meta is not None else _inmemory_owners.get(datasource_id)
     if owner_id is not None and owner_id != user_id:
         raise PermissionError(
             "Forbidden: You do not have permission to access another account's uploaded dataset."
         )
 
 
-def get_inmemory(datasource_id: str, user_id: Optional[str] = None) -> Optional[sqlite3.Connection]:
-    """Get in-memory SQLite connection, checking owner isolation when user_id is supplied."""
+def open_datasource_connection(
+    datasource_id: str,
+    user_id: Optional[str] = None,
+) -> tuple[Optional[sqlite3.Connection], bool]:
+    """
+    Open a read-only SQLite connection to an uploaded datasource.
+    Supports both process-local connections and shared persisted SQLite dataset files across workers/restarts.
+    Returns (conn, should_close).
+    """
     if user_id is not None:
         assert_datasource_access(datasource_id, user_id)
-    return _inmemory.get(datasource_id)
+
+    # 1. Prefer persisted SQLite dataset file so reads are consistent across workers & restarts
+    meta = _lookup_persisted_datasource(datasource_id)
+    if meta and meta.get("db_file_path") and os.path.exists(meta["db_file_path"]):
+        db_file = os.path.abspath(meta["db_file_path"])
+        try:
+            conn = sqlite3.connect(f"file:{db_file}?mode=ro", uri=True, check_same_thread=False)
+        except Exception:
+            conn = sqlite3.connect(db_file, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        return conn, True
+
+    # 2. Fallback to process-local in-memory connection (unit tests)
+    conn = _inmemory.get(datasource_id)
+    return conn, False
+
+
+def get_inmemory(datasource_id: str, user_id: Optional[str] = None) -> Optional[sqlite3.Connection]:
+    """Get SQLite connection for datasource, enforcing owner isolation across workers & restarts."""
+    if user_id is not None:
+        assert_datasource_access(datasource_id, user_id)
+    if datasource_id in _inmemory:
+        return _inmemory[datasource_id]
+    conn, _should_close = open_datasource_connection(datasource_id, user_id=user_id)
+    return conn
 
 
 def remove_inmemory(datasource_id: str) -> None:
-    """Remove an in-memory datasource and its owner binding."""
+    """Remove an uploaded datasource from local cache and persistent registry/disk."""
     conn = _inmemory.pop(datasource_id, None)
     _inmemory_owners.pop(datasource_id, None)
     if conn is not None:
@@ -134,39 +180,71 @@ def remove_inmemory(datasource_id: str) -> None:
         except Exception:
             pass
 
+    meta = _lookup_persisted_datasource(datasource_id)
+    if meta and meta.get("db_file_path") and os.path.exists(meta["db_file_path"]):
+        try:
+            os.remove(meta["db_file_path"])
+        except Exception:
+            pass
+
+    auth_db = getattr(get_settings(), "auth_db_path", "./auth.db") or "./auth.db"
+    if os.path.exists(auth_db):
+        try:
+            aconn = sqlite3.connect(auth_db)
+            aconn.execute("DELETE FROM uploaded_datasources WHERE datasource_id = ?", (datasource_id,))
+            aconn.commit()
+            aconn.close()
+        except Exception:
+            pass
+
 
 def list_datasources(user_id: Optional[str] = None) -> list[str]:
-    """List datasources accessible to the given user_id."""
-    if user_id is None:
-        return ["default"] + list(_inmemory.keys())
-    owned = [ds_id for ds_id in _inmemory if _inmemory_owners.get(ds_id) in (None, user_id)]
-    return ["default"] + owned
+    """List datasources accessible to the given user_id across persisted & in-memory stores."""
+    found = set()
+    auth_db = getattr(get_settings(), "auth_db_path", "./auth.db") or "./auth.db"
+    if os.path.exists(auth_db):
+        try:
+            aconn = sqlite3.connect(auth_db)
+            aconn.row_factory = sqlite3.Row
+            if user_id is None:
+                rows = aconn.execute("SELECT datasource_id FROM uploaded_datasources").fetchall()
+            else:
+                rows = aconn.execute(
+                    "SELECT datasource_id FROM uploaded_datasources WHERE owner_user_id IS NULL OR owner_user_id = ?",
+                    (user_id,),
+                ).fetchall()
+            for r in rows:
+                found.add(r["datasource_id"])
+            aconn.close()
+        except Exception:
+            pass
+
+    for ds_id in _inmemory:
+        if user_id is None or _inmemory_owners.get(ds_id) in (None, user_id):
+            found.add(ds_id)
+
+    return ["default"] + sorted(found)
 
 
 def execute_query(query: str, datasource_id: str = "default", user_id: Optional[str] = None) -> list[dict]:
-    """
-    Execute SQL query against appropriate database
-    - default: Main database (SQLite dev / PostgreSQL prod)
-    - other: In-memory CSV uploads (owner-checked)
-    """
     if datasource_id == "default":
         with get_database_connection() as conn:
             settings = get_settings()
-
             if settings.use_postgres:
                 cursor = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
                 cursor.execute(query)
-                results = cursor.fetchall()
-                return [dict(row) for row in results]
-            else:
-                cursor = conn.execute(query)
-                columns = [description[0] for description in cursor.description]
-                return [dict(zip(columns, row)) for row in cursor.fetchall()]
+                return [dict(row) for row in cursor.fetchall()]
+            cursor = conn.execute(query)
+            columns = [d[0] for d in cursor.description]
+            return [dict(zip(columns, row)) for row in cursor.fetchall()]
     else:
-        conn = get_inmemory(datasource_id, user_id=user_id)
+        conn, should_close = open_datasource_connection(datasource_id, user_id=user_id)
         if not conn:
             raise Exception(f"Datasource {datasource_id} not found")
-
-        cursor = conn.execute(query)
-        columns = [description[0] for description in cursor.description]
-        return [dict(zip(columns, row)) for row in cursor.fetchall()]
+        try:
+            cursor = conn.execute(query)
+            columns = [d[0] for d in cursor.description]
+            return [dict(zip(columns, row)) for row in cursor.fetchall()]
+        finally:
+            if should_close:
+                conn.close()

@@ -4,8 +4,10 @@ import { ToastProvider } from "@/components/ui/Toast";
 import { CookieConsent } from "@/components/ui/CookieConsent";
 import { StickyMobileCTA } from "@/components/ui/StickyMobileCTA";
 
+const SITE_URL = process.env.NEXT_PUBLIC_SITE_URL || "http://localhost:3000";
+
 export const metadata: Metadata = {
-  metadataBase: new URL("http://localhost:3000"),
+  metadataBase: new URL(SITE_URL),
   title: {
     default: "Asklytics — Verifiable Conversational BI & Analytics Platform",
     template: "%s | Asklytics",

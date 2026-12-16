@@ -1,11 +1,12 @@
-"""CSV upload — parse, normalize currency/date types with locale & override support, warn on invalid/ambiguous cells, and register owner-bound SQLite datasource."""
+"""CSV upload — parse, normalize currency/date types, persist SQLite dataset + metadata in auth.db across workers/restarts."""
+import os
 import sqlite3
 import uuid
 import io
 import re
 import json
 import logging
-from typing import Optional, Dict, List, Tuple, Any
+from typing import Optional, Dict, List, Any
 import pandas as pd
 from app.database.connection import register_inmemory, remove_inmemory
 from app.services.storage_service import upload_csv_to_storage
@@ -224,6 +225,59 @@ def preview_csv(
     }
 
 
+def _persist_uploaded_metadata(
+    datasource_id: str,
+    owner_user_id: Optional[str],
+    db_file_path: str,
+    filename: str,
+    file_size: int,
+    row_count: int,
+    schema: Dict[str, str],
+    warnings: List[str],
+    created_at: str,
+) -> None:
+    """Persist uploaded dataset metadata in shared auth.db so all workers & restarts enforce ownership."""
+    auth_db = getattr(get_settings(), "auth_db_path", "./auth.db") or "./auth.db"
+    aconn = sqlite3.connect(auth_db)
+    try:
+        aconn.execute("""
+            CREATE TABLE IF NOT EXISTS uploaded_datasources (
+                datasource_id TEXT PRIMARY KEY,
+                owner_user_id TEXT,
+                db_file_path TEXT NOT NULL,
+                table_name TEXT NOT NULL DEFAULT 'uploaded_data',
+                original_filename TEXT,
+                file_size INTEGER DEFAULT 0,
+                row_count INTEGER DEFAULT 0,
+                schema_json TEXT NOT NULL DEFAULT '{}',
+                warnings_json TEXT NOT NULL DEFAULT '[]',
+                created_at TEXT NOT NULL
+            )
+        """)
+        aconn.execute(
+            """
+            INSERT OR REPLACE INTO uploaded_datasources
+                (datasource_id, owner_user_id, db_file_path, table_name, original_filename, file_size, row_count, schema_json, warnings_json, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                datasource_id,
+                owner_user_id,
+                db_file_path,
+                TABLE_NAME,
+                filename,
+                file_size,
+                row_count,
+                json.dumps(schema),
+                json.dumps(warnings),
+                created_at,
+            ),
+        )
+        aconn.commit()
+    finally:
+        aconn.close()
+
+
 async def process_csv(
     file_bytes: bytes,
     filename: str,
@@ -232,11 +286,14 @@ async def process_csv(
     type_overrides: Optional[Dict[str, str]] = None,
 ) -> dict:
     """
-    Process CSV file: normalize types, flag ambiguous/invalid entries, store in Storage if configured,
-    and register an owner-bound in-memory SQLite datasource.
+    Process CSV file: normalize types, flag ambiguous/invalid entries, persist to a shared SQLite file
+    in uploads_dir + metadata in auth.db so datasets survive worker processes & restarts.
     """
     settings = get_settings()
     datasource_id = str(uuid.uuid4())
+    uploads_dir = os.path.abspath(getattr(settings, "uploads_dir", "./uploads") or "./uploads")
+    os.makedirs(uploads_dir, exist_ok=True)
+    db_file_path = os.path.join(uploads_dir, f"{datasource_id}.db")
 
     try:
         try:
@@ -255,7 +312,8 @@ async def process_csv(
 
         df, warnings = normalize_dataframe(df, locale=locale, type_overrides=type_overrides, return_diagnostics=True)
 
-        conn = sqlite3.connect(":memory:", check_same_thread=False)
+        # Persist SQLite table to shared file so every worker and post-restart session can query it
+        conn = sqlite3.connect(db_file_path, check_same_thread=False)
         conn.row_factory = sqlite3.Row
         df.to_sql(TABLE_NAME, conn, if_exists="replace", index=False)
         conn.commit()
@@ -268,25 +326,38 @@ async def process_csv(
                 file_info = await upload_csv_to_storage(file_bytes, filename, user_id)
                 logger.info(f"✅ File stored in Supabase Storage: {file_info['storage_path']}")
             except Exception as e:
-                logger.warning(f"⚠️ Supabase Storage failed, using in-memory only: {e}")
-        else:
-            logger.info("🔧 Development mode: using in-memory storage only")
+                logger.warning(f"⚠️ Supabase Storage failed, using persisted local dataset: {e}")
+
+        created_at = pd.Timestamp.now().isoformat()
+        schema = {col: str(dtype) for col, dtype in zip(df.columns, df.dtypes)}
+        preview_rows = json.loads(df.head(5).to_json(orient="records", date_format="iso"))
+
+        _persist_uploaded_metadata(
+            datasource_id=datasource_id,
+            owner_user_id=user_id,
+            db_file_path=db_file_path,
+            filename=filename,
+            file_size=len(file_bytes),
+            row_count=len(df),
+            schema=schema,
+            warnings=warnings,
+            created_at=created_at,
+        )
 
         _file_registry[datasource_id] = {
             "original_filename": filename,
             "file_size": len(file_bytes),
             "row_count": len(df),
             "columns": list(df.columns),
-            "created_at": pd.Timestamp.now().isoformat(),
+            "created_at": created_at,
             "storage_info": file_info,
             "user_id": user_id,
             "locale": locale,
             "warnings": warnings,
+            "db_file_path": db_file_path,
         }
 
-        schema = {col: str(dtype) for col, dtype in zip(df.columns, df.dtypes)}
-        preview_rows = json.loads(df.head(5).to_json(orient="records", date_format="iso"))
-        logger.info(f"CSV '{filename}' → datasource {datasource_id} owner={user_id} ({len(df):,} rows)")
+        logger.info(f"CSV '{filename}' → persisted datasource {datasource_id} owner={user_id} ({len(df):,} rows)")
 
         return {
             "datasource_id": datasource_id,
@@ -304,7 +375,24 @@ async def process_csv(
 
 
 def get_file_info(datasource_id: str, user_id: Optional[str] = None) -> dict:
-    """Get file metadata for a datasource, enforcing owner isolation when user_id is provided."""
+    """Get file metadata from auth.db or memory cache, enforcing owner isolation."""
+    auth_db = getattr(get_settings(), "auth_db_path", "./auth.db") or "./auth.db"
+    if os.path.exists(auth_db):
+        aconn = sqlite3.connect(auth_db)
+        aconn.row_factory = sqlite3.Row
+        try:
+            row = aconn.execute(
+                "SELECT * FROM uploaded_datasources WHERE datasource_id = ?",
+                (datasource_id,),
+            ).fetchone()
+            if row:
+                info = dict(row)
+                if user_id is not None and info.get("owner_user_id") not in (None, user_id):
+                    raise PermissionError("Forbidden: You do not have permission to access this uploaded file.")
+                return info
+        finally:
+            aconn.close()
+
     info = _file_registry.get(datasource_id, {})
     if info and user_id is not None and info.get("user_id") not in (None, user_id):
         raise PermissionError("Forbidden: You do not have permission to access this uploaded file.")
@@ -312,7 +400,38 @@ def get_file_info(datasource_id: str, user_id: Optional[str] = None) -> dict:
 
 
 def list_uploaded_files(user_id: Optional[str] = None) -> list:
-    """List uploaded files accessible to user_id."""
+    """List uploaded files from shared auth.db accessible to user_id."""
+    auth_db = getattr(get_settings(), "auth_db_path", "./auth.db") or "./auth.db"
+    if os.path.exists(auth_db):
+        aconn = sqlite3.connect(auth_db)
+        aconn.row_factory = sqlite3.Row
+        try:
+            cur = aconn.cursor()
+            cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='uploaded_datasources'")
+            if cur.fetchone():
+                if user_id is None:
+                    rows = cur.execute("SELECT * FROM uploaded_datasources ORDER BY created_at DESC").fetchall()
+                else:
+                    rows = cur.execute(
+                        "SELECT * FROM uploaded_datasources WHERE owner_user_id = ? ORDER BY created_at DESC",
+                        (user_id,),
+                    ).fetchall()
+                return [
+                    {
+                        "datasource_id": r["datasource_id"],
+                        "original_filename": r["original_filename"],
+                        "file_size": r["file_size"],
+                        "row_count": r["row_count"],
+                        "table_name": r["table_name"],
+                        "columns": list(json.loads(r["schema_json"] or "{}").keys()),
+                        "created_at": r["created_at"],
+                        "user_id": r["owner_user_id"],
+                    }
+                    for r in rows
+                ]
+        finally:
+            aconn.close()
+
     return [
         {"datasource_id": ds_id, **file_info}
         for ds_id, file_info in _file_registry.items()
@@ -322,18 +441,16 @@ def list_uploaded_files(user_id: Optional[str] = None) -> list:
 
 async def cleanup_datasource(datasource_id: str, user_id: Optional[str] = None) -> bool:
     """Clean up datasource after verifying ownership."""
-    info = _file_registry.get(datasource_id, {})
-    if info and user_id is not None and info.get("user_id") not in (None, user_id):
-        raise PermissionError("Forbidden: You do not have permission to delete another user's dataset.")
-
+    info = get_file_info(datasource_id, user_id=user_id)
     success = True
     file_info = _file_registry.pop(datasource_id, {})
     remove_inmemory(datasource_id)
 
-    if file_info.get("storage_info") and file_info["storage_info"].get("storage_path"):
+    storage_info = file_info.get("storage_info") if isinstance(file_info, dict) else None
+    if storage_info and storage_info.get("storage_path"):
         try:
             from app.services.storage_service import delete_csv_from_storage
-            await delete_csv_from_storage(file_info["storage_info"]["storage_path"])
+            await delete_csv_from_storage(storage_info["storage_path"])
         except Exception as e:
             logger.error(f"❌ Failed to delete from storage: {e}")
             success = False

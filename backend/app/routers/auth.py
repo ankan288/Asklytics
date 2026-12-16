@@ -1,8 +1,10 @@
 """
-Authentication router - Login, signup, token refresh endpoints.
+Authentication router - Login, signup, refresh rotation, server revocation logout, and /me.
 """
 import logging
-from fastapi import APIRouter, HTTPException, status, Request
+from typing import Optional
+from fastapi import APIRouter, HTTPException, status, Request, Body
+from pydantic import BaseModel
 from app.models.auth_models import (
     SignUpRequest, LoginRequest, RefreshTokenRequest,
     TokenResponse, UserProfile, AuthResponse
@@ -15,43 +17,26 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/auth", tags=["auth"])
 
 
+class LogoutRequest(BaseModel):
+    refresh_token: Optional[str] = None
+
+
 @router.post("/register", response_model=AuthResponse, status_code=status.HTTP_201_CREATED)
 async def register(request: SignUpRequest):
-    """
-    Register new user account.
-
-    Args:
-        request: {email: str, password: str}
-
-    Returns:
-        {user, access_token, refresh_token}
-
-    Raises:
-        409: Email already registered
-        400: Invalid input
-    """
+    """Register new user account using bcrypt password hashing."""
     user_service = UserService()
 
-    # Check if email already exists
     existing_user = user_service.get_user_by_email(request.email)
     if existing_user:
-        logger.warning(f"Signup attempt with existing email: {request.email}")
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Email already registered"
         )
 
     try:
-        # Hash password
         hashed_password = AuthService.hash_password(request.password)
-
-        # Create user
         user_id = user_service.create_user(request.email, hashed_password)
-
-        # Create session with tokens
         tokens = user_service.create_session(user_id)
-
-        # Get user info (without password)
         user = user_service.get_user_by_id(user_id)
 
         return AuthResponse(
@@ -65,44 +50,23 @@ async def register(request: SignUpRequest):
             access_token=tokens["access_token"],
             refresh_token=tokens["refresh_token"],
             token_type="bearer",
-            expires_in=3600
+            expires_in=tokens["expires_in"]
         )
-
     except ValueError as e:
-        logger.warning(f"Signup error: {e}")
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(e)
-        )
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
     except Exception as e:
         logger.error(f"Signup error: {e}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to create account"
-        )
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed to create account")
 
 
 @router.post("/login", response_model=AuthResponse)
 async def login(request: LoginRequest):
-    """
-    Login with email and password.
-
-    Args:
-        request: {email: str, password: str}
-
-    Returns:
-        {user, access_token, refresh_token}
-
-    Raises:
-        401: Invalid email or password
-    """
+    """Login with email and password; automatically upgrades legacy SHA-256 hashes to bcrypt."""
     user_service = UserService()
 
     try:
-        # Get user by email
         user = user_service.get_user_by_email(request.email)
 
-        # Verify user exists and password is correct
         if not user or not AuthService.verify_password(request.password, user["hashed_password"]):
             logger.warning(f"Failed login attempt for: {request.email}")
             raise HTTPException(
@@ -110,18 +74,16 @@ async def login(request: LoginRequest):
                 detail="Invalid email or password"
             )
 
-        # Check if account is active
         if not user.get("is_active", True):
-            logger.warning(f"Login attempt on inactive account: {request.email}")
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Account is inactive"
-            )
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Account is inactive")
 
-        # Update last_login
+        # Upgrade legacy SHA-256 password hash transparently to bcrypt
+        if AuthService.needs_rehash(user["hashed_password"]):
+            new_hash = AuthService.hash_password(request.password)
+            user_service.update_password_hash(user["user_id"], new_hash)
+            logger.info(f"Migrated legacy password hash to bcrypt for user {user['user_id']}")
+
         user_service.update_last_login(user["user_id"])
-
-        # Create new session with tokens
         tokens = user_service.create_session(user["user_id"])
 
         return AuthResponse(
@@ -135,111 +97,97 @@ async def login(request: LoginRequest):
             access_token=tokens["access_token"],
             refresh_token=tokens["refresh_token"],
             token_type="bearer",
-            expires_in=3600
+            expires_in=tokens["expires_in"]
         )
-
     except HTTPException:
         raise
     except Exception as e:
         logger.error(f"Login error: {e}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Login failed"
-        )
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Login failed")
 
 
 @router.post("/refresh", response_model=TokenResponse)
 async def refresh(request: RefreshTokenRequest):
     """
-    Refresh access token using refresh token.
-
-    Args:
-        request: {refresh_token: str}
-
-    Returns:
-        {access_token, token_type, expires_in}
-
-    Raises:
-        401: Invalid or expired refresh token
+    Validate refresh token signature, expiry, and session revocation/rotation state;
+    issue a rotated access + refresh token pair matching TokenResponse.
     """
-    try:
-        # Verify refresh token and get user_id
-        user_id = AuthService.verify_token(request.refresh_token, token_type="refresh")
-
-        # Generate new access token
-        tokens = AuthService.refresh_access_token(request.refresh_token)
-
-        return TokenResponse(**tokens)
-
-    except ValueError as e:
-        logger.warning(f"Token refresh failed: {e}")
+    payload = AuthService.verify_token_payload(request.refresh_token, token_type="refresh")
+    if not payload:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or expired refresh token"
         )
-    except Exception as e:
-        logger.error(f"Token refresh error: {e}")
+
+    user_service = UserService()
+    rotated = user_service.rotate_refresh_session(request.refresh_token)
+    if not rotated:
         raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Token refresh failed"
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Refresh token revoked, reused, or expired"
         )
+
+    return TokenResponse(
+        access_token=rotated["access_token"],
+        refresh_token=rotated["refresh_token"],
+        token_type=rotated["token_type"],
+        expires_in=rotated["expires_in"],
+    )
 
 
 @router.post("/logout")
-async def logout(request: Request):
+async def logout(
+    request: Request,
+    body: Optional[LogoutRequest] = Body(default=None),
+):
     """
-    Logout user and revoke active session in backend database.
+    Logout user and revoke active session (both access and refresh tokens) in backend database.
     """
+    user_service = UserService()
     auth_header = request.headers.get("Authorization", "")
     token = AuthService.extract_token_from_header(auth_header)
+
+    revoked_any = False
     if token:
-        user_service = UserService()
-        user_service.revoke_session(token)
-        logger.info("Session revoked in database on logout")
-    return {"status": "logged out", "message": "Session revoked successfully"}
+        payload = AuthService.verify_token_payload(token, token_type="access")
+        sid = payload.get("sid") if payload else None
+        if user_service.revoke_session(token, session_id=sid):
+            revoked_any = True
+
+    if body and body.refresh_token:
+        r_payload = AuthService.verify_token_payload(body.refresh_token, token_type="refresh")
+        r_sid = r_payload.get("sid") if r_payload else None
+        if user_service.revoke_session(body.refresh_token, session_id=r_sid):
+            revoked_any = True
+
+    logger.info(f"Logout processed (session revoked={revoked_any})")
+    return {"status": "logged out", "revoked": revoked_any, "message": "Session revoked successfully"}
 
 
 @router.get("/me", response_model=UserProfile)
 async def get_current_user(request: Request):
-    """
-    Get current user info (requires valid access token in Authorization header).
-    """
+    """Get current user info (requires valid, unrevoked access token)."""
     user_service = UserService()
     user_id = getattr(request.state, "user_id", None)
     if not user_id:
         auth_header = request.headers.get("Authorization", "")
         token = AuthService.extract_token_from_header(auth_header)
         if token:
-            user_id = AuthService.verify_token(token, token_type="access")
+            payload = AuthService.verify_token_payload(token, token_type="access")
+            if payload and not user_service.is_session_revoked(token, session_id=payload.get("sid")):
+                user_id = payload.get("sub")
 
     if not user_id:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Not authenticated"
-        )
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Not authenticated")
 
-    try:
-        user = user_service.get_user_by_id(user_id)
+    user = user_service.get_user_by_id(user_id)
+    if not user:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
 
-        if not user:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="User not found"
-            )
-
-        return UserProfile(
-            id=user["user_id"],
-            email=user["email"],
-            role=user.get("role", "user"),
-            created_at=user["created_at"],
-            last_login=user["last_login"]
-        )
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Error fetching user: {e}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Error fetching user"
-        )
+    return UserProfile(
+        id=user["user_id"],
+        email=user["email"],
+        role=user.get("role", "user"),
+        created_at=user["created_at"],
+        last_login=user["last_login"]
+    )

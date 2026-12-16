@@ -37,7 +37,7 @@ def query(
     body: QueryRequest,
     user_id: str = Depends(get_current_user),
 ):
-    # 1. Enforce strict ownership on session & uploaded datasource
+    # 1. Enforce strict ownership & datasource binding on session + uploaded datasource
     try:
         assert_datasource_access(body.datasource_id, user_id)
         session = session_service.get_session(body.session_id, user_id=user_id)
@@ -46,6 +46,17 @@ def query(
 
     if session is None:
         body.session_id = session_service.create_session(body.datasource_id, user_id=user_id)
+    elif session.get("datasource_id") and session["datasource_id"] != body.datasource_id:
+        if body.switch_datasource:
+            session_service.rebind_session_datasource(body.session_id, body.datasource_id, user_id=user_id)
+        else:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"Session datasource mismatch: session '{body.session_id}' is bound to datasource "
+                    f"'{session['datasource_id']}', cannot query '{body.datasource_id}' without switching sessions."
+                ),
+            )
 
     # 2. Check for underspecified / ambiguous queries (Ambiguity Chips)
     if not body.skip_disambiguation:

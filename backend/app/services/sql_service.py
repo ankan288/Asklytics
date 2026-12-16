@@ -8,7 +8,12 @@ import logging
 from typing import Any, Dict, List, Tuple, Set, Optional
 import sqlglot
 from sqlglot import exp
-from app.database.connection import get_file_connection, get_inmemory, assert_datasource_access
+from app.database.connection import (
+    get_file_connection,
+    get_inmemory,
+    open_datasource_connection,
+    assert_datasource_access,
+)
 from app.config import get_settings
 
 logger = logging.getLogger(__name__)
@@ -399,10 +404,78 @@ def _open_analytics_conn(datasource_id: str, user_id: Optional[str]) -> Tuple[sq
         except Exception as e:
             logger.warning(f"Failed to open URI read-only connection ({e}), using standard connection.")
             return get_file_connection(db_path), True
-    conn = get_inmemory(datasource_id, user_id=user_id)
+    conn, should_close = open_datasource_connection(datasource_id, user_id=user_id)
     if conn is None:
         raise ValueError(f"Unknown datasource: {datasource_id}")
-    return conn, False
+    return conn, should_close
+
+
+def _execute_protected_sql(
+    conn: sqlite3.Connection,
+    sql_stmt: str,
+    datasource_id: str,
+    user_id: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Centralized protected SQLite execution used by ALL query paths (preview, KPI totals, COUNT, export).
+    Enforces:
+      - Engine-level SQLite Authorizer (SQLITE_DENY on unauthorized/auth tables)
+      - 5.0-second execution progress timeout handler
+      - Bounded SQL text UDFs (printf/format/replace/group_concat capped at 16KB)
+      - Per-cell text byte ceiling check
+      - Deterministic cleanup of authorizer and progress handler
+    """
+    exec_start = time.time()
+
+    def _progress_timeout():
+        if time.time() - exec_start > MAX_EXECUTION_TIMEOUT_SECONDS:
+            return 1
+        return 0
+
+    allowed_tables, _ = get_schema_metadata(datasource_id, user_id=user_id)
+    allowed_set = {t.lower() for t in allowed_tables}
+
+    def _authorizer_callback(action, arg1, arg2, dbname, source):
+        if action == sqlite3.SQLITE_READ:
+            table_name = (arg1 or "").lower()
+            if table_name and (table_name not in allowed_set or table_name in DENIED_TABLES):
+                logger.error(f"SQLITE_DENY triggered on unauthorized table access: {table_name}")
+                return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    udf_error: Dict[str, Optional[str]] = {"msg": None}
+    try:
+        _install_bounded_text_functions(conn, udf_error)
+        conn.set_authorizer(_authorizer_callback)
+        conn.set_progress_handler(_progress_timeout, 1000)
+        conn.row_factory = sqlite3.Row
+
+        cur = conn.execute(sql_stmt)
+        rows = [dict(r) for r in cur.fetchall()]
+
+        for row in rows:
+            for val in row.values():
+                if isinstance(val, str) and len(val) > MAX_SQL_TEXT_OUTPUT_BYTES:
+                    raise PermissionError(
+                        f"Security Alert: Query cell text length ({len(val):,}) exceeded safe bound ({MAX_SQL_TEXT_OUTPUT_BYTES:,})."
+                    )
+        return rows
+    except PermissionError:
+        raise
+    except sqlite3.OperationalError as e:
+        if udf_error.get("msg"):
+            raise PermissionError(udf_error["msg"])
+        if time.time() - exec_start >= MAX_EXECUTION_TIMEOUT_SECONDS:
+            raise TimeoutError(f"Query execution timed out (exceeded {MAX_EXECUTION_TIMEOUT_SECONDS}s limit).")
+        raise ValueError(f"SQL execution error: {e}")
+    except sqlite3.DatabaseError as e:
+        raise PermissionError(f"Security Alert: Execution denied by database authorizer: {e}")
+    finally:
+        try:
+            conn.set_authorizer(lambda *args: sqlite3.SQLITE_OK)
+            conn.set_progress_handler(None, 0)
+        except Exception:
+            pass
 
 
 def execute_query(
@@ -424,8 +497,7 @@ def execute_query_with_telemetry(
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """
     Validates SQL via AST + text bounds, checks datasource ownership, executes on a read-only
-    SQLite connection with SQLITE_DENY authorizer & bounded UDFs, enforces 5.0s timeout,
-    computes exact full-dataset row count on truncation, and captures execution metrics.
+    SQLite connection through _execute_protected_sql, and computes exact counts on truncation.
     """
     if user_id is not None:
         assert_datasource_access(datasource_id, user_id)
@@ -434,7 +506,6 @@ def execute_query_with_telemetry(
         sql, datasource_id, user_id=user_id, max_limit=max_limit, offset=offset
     )
 
-    # Probe LIMIT + 1 when safety ceiling is active so truncation is never silent
     effective_limit = ast_metadata.get("limit_applied", max_limit)
     parsed_for_probe = sqlglot.parse_one(sanitized_sql, read="sqlite")
     if effective_limit == max_limit and offset == 0:
@@ -445,53 +516,19 @@ def execute_query_with_telemetry(
     start_time = time.perf_counter()
     conn, should_close = _open_analytics_conn(datasource_id, user_id)
 
-    exec_start = time.time()
-    def _progress_timeout():
-        if time.time() - exec_start > MAX_EXECUTION_TIMEOUT_SECONDS:
-            return 1
-        return 0
-
-    allowed_tables, _ = get_schema_metadata(datasource_id, user_id=user_id)
-    allowed_set = {t.lower() for t in allowed_tables}
-
-    def _authorizer_callback(action, arg1, arg2, dbname, source):
-        if action == sqlite3.SQLITE_READ:
-            table_name = (arg1 or "").lower()
-            if table_name and (table_name not in allowed_set or table_name in DENIED_TABLES):
-                logger.error(f"SQLITE_DENY triggered on unauthorized table access: {table_name}")
-                return sqlite3.SQLITE_DENY
-        return sqlite3.SQLITE_OK
-
-    udf_error: Dict[str, Optional[str]] = {"msg": None}
-
     try:
-        _install_bounded_text_functions(conn, udf_error)
-        conn.set_authorizer(_authorizer_callback)
-        conn.set_progress_handler(_progress_timeout, 1000)
-        conn.row_factory = sqlite3.Row
-
-        cur = conn.execute(exec_sql)
-        raw_rows = [dict(r) for r in cur.fetchall()]
+        raw_rows = _execute_protected_sql(conn, exec_sql, datasource_id, user_id=user_id)
         truncated = (offset == 0 and len(raw_rows) > max_limit) or offset > 0
         rows = raw_rows[:max_limit] if len(raw_rows) > max_limit else raw_rows
 
-        # Verify no individual text cell exceeds safe ceiling
-        for row in rows:
-            for val in row.values():
-                if isinstance(val, str) and len(val) > MAX_SQL_TEXT_OUTPUT_BYTES:
-                    raise PermissionError(
-                        f"Security Alert: Query cell text length ({len(val):,}) exceeded safe bound ({MAX_SQL_TEXT_OUTPUT_BYTES:,})."
-                    )
-
         total_rows_available = len(rows)
         if truncated:
-            # Calculate exact full matching row count so preview limits never hide true totals
             base_no_limit = sqlglot.parse_one(sanitized_sql, read="sqlite")
             base_no_limit.set("limit", None)
             base_no_limit.set("offset", None)
             count_sql = f"SELECT COUNT(*) AS cnt FROM ({base_no_limit.sql(dialect='sqlite')}) AS _cnt_sub"
-            cnt_row = conn.execute(count_sql).fetchone()
-            total_rows_available = int(cnt_row["cnt"]) if cnt_row else len(rows)
+            cnt_rows = _execute_protected_sql(conn, count_sql, datasource_id, user_id=user_id)
+            total_rows_available = int(cnt_rows[0]["cnt"]) if cnt_rows else len(rows)
             truncated = total_rows_available > (offset + len(rows)) or offset > 0
 
         elapsed_ms = round((time.perf_counter() - start_time) * 1000, 2)
@@ -508,22 +545,7 @@ def execute_query_with_telemetry(
             "ast_metadata": ast_metadata,
         }
         return rows, telemetry
-    except PermissionError:
-        raise
-    except sqlite3.OperationalError as e:
-        if udf_error.get("msg"):
-            raise PermissionError(udf_error["msg"])
-        if time.time() - exec_start >= MAX_EXECUTION_TIMEOUT_SECONDS:
-            raise TimeoutError(f"Query execution timed out (exceeded {MAX_EXECUTION_TIMEOUT_SECONDS}s limit).")
-        raise ValueError(f"SQL execution error: {e}")
-    except sqlite3.DatabaseError as e:
-        raise PermissionError(f"Security Alert: Execution denied by database authorizer: {e}")
     finally:
-        try:
-            conn.set_authorizer(lambda *args: sqlite3.SQLITE_OK)
-            conn.set_progress_handler(None, 0)
-        except Exception:
-            pass
         if should_close:
             conn.close()
 
@@ -535,8 +557,8 @@ def compute_exact_kpi_totals(
     user_id: Optional[str] = None,
 ) -> Dict[str, float]:
     """
-    Separate preview limits from headline KPI calculations:
-    Computes SUM over the complete unclamped result set so 1,000-row previews never alter totals.
+    Separate preview limits from headline KPI calculations using the exact same
+    protected SQLite executor (authorizer, 5.0s progress timeout, bounded text functions).
     """
     if not kpi_columns:
         return {}
@@ -556,27 +578,12 @@ def compute_exact_kpi_totals(
     agg_sql = f"SELECT {agg_exprs} FROM ({base_no_limit.sql(dialect='sqlite')}) AS _kpi_sub"
 
     conn, should_close = _open_analytics_conn(datasource_id, user_id)
-    allowed_tables, _ = get_schema_metadata(datasource_id, user_id=user_id)
-    allowed_set = {t.lower() for t in allowed_tables}
-
-    def _auth_cb(action, arg1, arg2, dbname, source):
-        if action == sqlite3.SQLITE_READ:
-            tname = (arg1 or "").lower()
-            if tname and (tname not in allowed_set or tname in DENIED_TABLES):
-                return sqlite3.SQLITE_DENY
-        return sqlite3.SQLITE_OK
-
     try:
-        conn.set_authorizer(_auth_cb)
-        conn.row_factory = sqlite3.Row
-        row = conn.execute(agg_sql).fetchone()
-        if not row:
+        rows = _execute_protected_sql(conn, agg_sql, datasource_id, user_id=user_id)
+        if not rows:
             return {}
-        return {c: round(float(row[c]), 2) for c in safe_cols if row[c] is not None}
+        row = rows[0]
+        return {c: round(float(row[c]), 2) for c in safe_cols if row.get(c) is not None}
     finally:
-        try:
-            conn.set_authorizer(lambda *args: sqlite3.SQLITE_OK)
-        except Exception:
-            pass
         if should_close:
             conn.close()

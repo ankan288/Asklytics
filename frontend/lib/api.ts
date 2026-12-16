@@ -9,9 +9,17 @@ function getStoredToken(): string | null {
   return null
 }
 
-let authToken: string | null = getStoredToken()
+function getStoredRefreshToken(): string | null {
+  if (typeof window !== "undefined") {
+    return localStorage.getItem("asklytics_refresh_token") || null
+  }
+  return null
+}
 
-// Function to set the auth token (called from useAuth hook)
+let authToken: string | null = getStoredToken()
+// Single-flight refresh lock prevents concurrent 401 storms from rotating tokens multiple times
+let refreshPromise: Promise<string | null> | null = null
+
 export function setAuthToken(token: string | null) {
   authToken = token
   if (typeof window !== "undefined") {
@@ -27,14 +35,60 @@ export function getAuthToken(): string | null {
   return authToken || getStoredToken()
 }
 
-async function apiFetch<T>(path: string, options: RequestInit = {}): Promise<T> {
+function clearLocalSessionAndRedirect() {
+  authToken = null
+  if (typeof window !== "undefined") {
+    localStorage.removeItem("asklytics_token")
+    localStorage.removeItem("asklytics_refresh_token")
+    localStorage.removeItem("asklytics_user")
+
+    const pathname = window.location.pathname
+    if (pathname.startsWith("/dashboard") || pathname.startsWith("/admin")) {
+      window.location.href = `/login?redirect=${encodeURIComponent(pathname)}`
+    }
+  }
+}
+
+async function performSingleFlightRefresh(): Promise<string | null> {
+  if (refreshPromise) return refreshPromise
+
+  refreshPromise = (async () => {
+    const storedRefresh = getStoredRefreshToken()
+    if (!storedRefresh) return null
+
+    try {
+      const res = await fetch(`${API_BASE}/auth/refresh`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ refresh_token: storedRefresh }),
+      })
+      if (!res.ok) return null
+
+      const data = (await res.json()) as { access_token: string; refresh_token?: string }
+      if (!data.access_token) return null
+
+      setAuthToken(data.access_token)
+      if (typeof window !== "undefined" && data.refresh_token) {
+        localStorage.setItem("asklytics_refresh_token", data.refresh_token)
+      }
+      return data.access_token
+    } catch {
+      return null
+    } finally {
+      refreshPromise = null
+    }
+  })()
+
+  return refreshPromise
+}
+
+async function apiFetch<T>(path: string, options: RequestInit = {}, _isRetry = false): Promise<T> {
   const token = authToken || getStoredToken()
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
-    ...(options.headers as Record<string, string>)
+    ...(options.headers as Record<string, string>),
   }
 
-  // Attach JWT token if available
   if (token) {
     headers["Authorization"] = `Bearer ${token}`
   }
@@ -44,19 +98,16 @@ async function apiFetch<T>(path: string, options: RequestInit = {}): Promise<T> 
     headers,
   })
 
-  // Handle 401 - token expired or invalid
-  if (res.status === 401) {
-    authToken = null
-    if (typeof window !== "undefined") {
-      localStorage.removeItem("asklytics_token")
-      localStorage.removeItem("asklytics_refresh_token")
-      localStorage.removeItem("asklytics_user")
-      
-      const pathname = window.location.pathname
-      if (pathname.startsWith("/dashboard") || pathname.startsWith("/admin")) {
-        window.location.href = `/login?redirect=${encodeURIComponent(pathname)}`
-      }
+  // Handle 401 with single-flight automatic token refresh + single retry (skip for /auth/* endpoints)
+  if (res.status === 401 && !_isRetry && !path.startsWith("/auth/")) {
+    const newToken = await performSingleFlightRefresh()
+    if (newToken) {
+      return apiFetch<T>(path, options, true)
     }
+  }
+
+  if (res.status === 401) {
+    clearLocalSessionAndRedirect()
     throw new Error("Authentication required. Please log in.")
   }
 
@@ -96,6 +147,9 @@ export async function refreshToken(refresh_token: string): Promise<AuthResponse>
     body: JSON.stringify({ refresh_token }),
   })
   setAuthToken(response.access_token)
+  if (typeof window !== "undefined" && response.refresh_token) {
+    localStorage.setItem("asklytics_refresh_token", response.refresh_token)
+  }
   return response
 }
 
@@ -103,7 +157,24 @@ export async function getCurrentUser(): Promise<User> {
   return apiFetch<User>("/auth/me")
 }
 
-export function logoutApi(): void {
+export async function logoutApi(): Promise<void> {
+  const token = authToken || getStoredToken()
+  const storedRefresh = getStoredRefreshToken()
+
+  if (token || storedRefresh) {
+    try {
+      const headers: Record<string, string> = { "Content-Type": "application/json" }
+      if (token) headers["Authorization"] = `Bearer ${token}`
+      await fetch(`${API_BASE}/auth/logout`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ refresh_token: storedRefresh }),
+      })
+    } catch {
+      // Proceed to clear local credentials even if network fails
+    }
+  }
+
   setAuthToken(null)
   if (typeof window !== "undefined") {
     localStorage.removeItem("asklytics_token")
@@ -249,24 +320,26 @@ export async function uploadCsv(
   form.append("locale", locale)
   if (typeOverrides) form.append("type_overrides", JSON.stringify(typeOverrides))
 
-  const token = authToken || getStoredToken()
-  const headers: Record<string, string> = {}
-  if (token) {
-    headers["Authorization"] = `Bearer ${token}`
+  const uploadWithToken = async (tok: string | null) => {
+    const headers: Record<string, string> = {}
+    if (tok) headers["Authorization"] = `Bearer ${tok}`
+    return fetch(`${API_BASE}/upload/csv`, {
+      method: "POST",
+      body: form,
+      headers,
+    })
   }
 
-  const res = await fetch(`${API_BASE}/upload/csv`, {
-    method: "POST",
-    body: form,
-    headers,
-  })
+  let res = await uploadWithToken(authToken || getStoredToken())
+  if (res.status === 401) {
+    const refreshed = await performSingleFlightRefresh()
+    if (refreshed) {
+      res = await uploadWithToken(refreshed)
+    }
+  }
 
   if (res.status === 401) {
-    authToken = null
-    if (typeof window !== "undefined") {
-      localStorage.removeItem("asklytics_token")
-      window.location.href = `/login?redirect=${encodeURIComponent(window.location.pathname)}`
-    }
+    clearLocalSessionAndRedirect()
     throw new Error("Authentication required. Please log in.")
   }
 

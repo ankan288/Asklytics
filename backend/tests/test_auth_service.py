@@ -1,4 +1,4 @@
-"""Production test suite for Authentication & Security Services (Password hashing, JWT generation, validation)."""
+"""Production test suite for Authentication & Security Services (bcrypt, JWT generation, validation)."""
 
 import pytest
 from app.services.auth_service import AuthService
@@ -8,8 +8,9 @@ def test_password_hashing_and_verification():
     raw_password = "SecurePassword123!"
     hashed = AuthService.hash_password(raw_password)
 
-    assert ":" in hashed  # salt:hash format
+    assert hashed.startswith("$2")  # Adaptive bcrypt format ($2b$/$2a$)
     assert hashed != raw_password
+    assert AuthService.needs_rehash(hashed) is False
 
     # Correct password verifies
     assert AuthService.verify_password(raw_password, hashed) is True
