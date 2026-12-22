@@ -8,7 +8,8 @@ import json
 import logging
 from typing import Optional, Dict, List, Any
 import pandas as pd
-from app.database.connection import register_inmemory, remove_inmemory
+from app.database.init_auth_tables import connect_auth_db
+from app.database.connection import remove_inmemory
 from app.services.storage_service import upload_csv_to_storage
 from app.config import get_settings
 
@@ -238,7 +239,7 @@ def _persist_uploaded_metadata(
 ) -> None:
     """Persist uploaded dataset metadata in shared auth.db so all workers & restarts enforce ownership."""
     auth_db = getattr(get_settings(), "auth_db_path", "./auth.db") or "./auth.db"
-    aconn = sqlite3.connect(auth_db)
+    aconn = connect_auth_db(auth_db)
     try:
         aconn.execute("""
             CREATE TABLE IF NOT EXISTS uploaded_datasources (
@@ -312,13 +313,14 @@ async def process_csv(
 
         df, warnings = normalize_dataframe(df, locale=locale, type_overrides=type_overrides, return_diagnostics=True)
 
-        # Persist SQLite table to shared file so every worker and post-restart session can query it
+        # Persist SQLite table to shared file and close handle immediately so concurrent workers
+        # open clean per-request read-only descriptors without holding idle locks.
         conn = sqlite3.connect(db_file_path, check_same_thread=False)
-        conn.row_factory = sqlite3.Row
-        df.to_sql(TABLE_NAME, conn, if_exists="replace", index=False)
-        conn.commit()
-
-        register_inmemory(datasource_id, conn, owner_id=user_id)
+        try:
+            df.to_sql(TABLE_NAME, conn, if_exists="replace", index=False)
+            conn.commit()
+        finally:
+            conn.close()
 
         file_info = None
         if settings.environment == "production" and settings.supabase_url:

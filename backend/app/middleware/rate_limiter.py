@@ -12,6 +12,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 from app.config import get_settings
+from app.database.init_auth_tables import connect_auth_db
 
 logger = logging.getLogger(__name__)
 
@@ -59,7 +60,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
 
         window_start = now - window_secs
         try:
-            conn = sqlite3.connect(auth_db, timeout=2.0)
+            conn = connect_auth_db(auth_db)
             cur = conn.cursor()
             cur.execute("""
                 CREATE TABLE IF NOT EXISTS rate_limits (

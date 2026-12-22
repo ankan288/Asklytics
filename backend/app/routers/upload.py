@@ -10,9 +10,10 @@ from app.middleware.auth import get_current_user
 router = APIRouter(prefix="/upload", tags=["upload"])
 
 MAX_FILE_SIZE = 25 * 1024 * 1024  # 25 Megabytes
+UPLOAD_CHUNK_SIZE = 1024 * 1024    # 1 MB streaming chunks
 
 
-def _validate_csv_upload(file: UploadFile, content: bytes) -> str:
+def _validate_upload_headers(file: UploadFile) -> str:
     if not file.filename:
         raise HTTPException(status_code=400, detail="Missing file name.")
 
@@ -26,16 +27,35 @@ def _validate_csv_upload(file: UploadFile, content: bytes) -> str:
     if file.content_type and not any(t in file.content_type.lower() for t in ["csv", "text/plain", "octet-stream", "excel"]):
         raise HTTPException(status_code=400, detail="MIME type rejected. Expected text/csv format.")
 
-    if len(content) == 0:
+    return base_name
+
+
+async def _read_upload_bounded(file: UploadFile, max_bytes: int = MAX_FILE_SIZE) -> bytes:
+    """Stream upload in 1 MB chunks and abort immediately before buffering oversized files in RAM."""
+    chunks: list[bytes] = []
+    total_size = 0
+    while True:
+        chunk = await file.read(UPLOAD_CHUNK_SIZE)
+        if not chunk:
+            break
+        if total_size == 0 and b"\x00" in chunk[:1024]:
+            raise HTTPException(status_code=400, detail="Corrupted file format: Binary characters detected in CSV text.")
+        total_size += len(chunk)
+        if total_size > max_bytes:
+            chunks.clear()
+            raise HTTPException(
+                status_code=413,
+                detail=f"File too large. Maximum supported size is {max_bytes // (1024 * 1024)} MB.",
+            )
+        chunks.append(chunk)
+
+    if total_size == 0:
         raise HTTPException(status_code=400, detail="Uploaded file is empty.")
 
-    if len(content) > MAX_FILE_SIZE:
-        raise HTTPException(status_code=413, detail=f"File too large. Maximum supported size is {MAX_FILE_SIZE // (1024 * 1024)} MB.")
-
+    content = b"".join(chunks)
     if b"\x00" in content[:1024]:
         raise HTTPException(status_code=400, detail="Corrupted file format: Binary characters detected in CSV text.")
-
-    return base_name
+    return content
 
 
 def _parse_overrides(type_overrides: Optional[str]) -> Optional[dict]:
@@ -58,8 +78,8 @@ async def preview_csv(
     user_id: str = Depends(get_current_user),
 ):
     """Preview inferred column types, normalized sample rows, and warnings before import."""
-    content = await file.read()
-    _validate_csv_upload(file, content)
+    _validate_upload_headers(file)
+    content = await _read_upload_bounded(file)
     overrides = _parse_overrides(type_overrides)
     try:
         return csv_service.preview_csv(content, locale=locale, type_overrides=overrides)
@@ -74,8 +94,8 @@ async def upload_csv(
     type_overrides: Optional[str] = Form(None),
     user_id: str = Depends(get_current_user),
 ):
-    content = await file.read()
-    base_name = _validate_csv_upload(file, content)
+    base_name = _validate_upload_headers(file)
+    content = await _read_upload_bounded(file)
     overrides = _parse_overrides(type_overrides)
 
     try:

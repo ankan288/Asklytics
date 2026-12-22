@@ -13,6 +13,7 @@ except ImportError:
     POSTGRES_AVAILABLE = False
 
 from app.config import get_settings
+from app.database.init_auth_tables import connect_auth_db
 
 logger = logging.getLogger(__name__)
 
@@ -79,8 +80,7 @@ def _lookup_persisted_datasource(datasource_id: str) -> Optional[dict]:
     auth_db = getattr(get_settings(), "auth_db_path", "./auth.db") or "./auth.db"
     if not os.path.exists(auth_db):
         return None
-    conn = sqlite3.connect(auth_db)
-    conn.row_factory = sqlite3.Row
+    conn = connect_auth_db(auth_db, row_factory=True)
     try:
         cur = conn.cursor()
         cur.execute(
@@ -190,7 +190,7 @@ def remove_inmemory(datasource_id: str) -> None:
     auth_db = getattr(get_settings(), "auth_db_path", "./auth.db") or "./auth.db"
     if os.path.exists(auth_db):
         try:
-            aconn = sqlite3.connect(auth_db)
+            aconn = connect_auth_db(auth_db)
             aconn.execute("DELETE FROM uploaded_datasources WHERE datasource_id = ?", (datasource_id,))
             aconn.commit()
             aconn.close()
@@ -204,8 +204,7 @@ def list_datasources(user_id: Optional[str] = None) -> list[str]:
     auth_db = getattr(get_settings(), "auth_db_path", "./auth.db") or "./auth.db"
     if os.path.exists(auth_db):
         try:
-            aconn = sqlite3.connect(auth_db)
-            aconn.row_factory = sqlite3.Row
+            aconn = connect_auth_db(auth_db, row_factory=True)
             if user_id is None:
                 rows = aconn.execute("SELECT datasource_id FROM uploaded_datasources").fetchall()
             else:

@@ -117,12 +117,33 @@ async def update_user_role(
     if not target_user:
         raise HTTPException(status_code=404, detail="User not found")
 
+    old_role = target_user.get("role", "user")
     try:
         user_service.update_user_role(user_id, body.role)
-        logger.info(f"Admin {admin_user['email']} updated role of user {user_id} to {body.role}")
-        return {"status": "success", "user_id": user_id, "new_role": body.role}
+        user_service.record_admin_audit(
+            actor_user_id=admin_user.get("user_id"),
+            actor_email=admin_user.get("email", "admin"),
+            action="ROLE_CHANGE",
+            target_user_id=user_id,
+            target_email=target_user.get("email"),
+            old_value=old_role,
+            new_value=body.role,
+            details=f"Role updated from {old_role} to {body.role}",
+        )
+        logger.info(f"Admin {admin_user['email']} updated role of user {user_id} from {old_role} to {body.role}")
+        return {"status": "success", "user_id": user_id, "old_role": old_role, "new_role": body.role}
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.get("/audit-logs")
+async def get_admin_audit_logs(
+    limit: int = 100,
+    admin_user: Dict = Depends(require_admin),
+):
+    """Retrieve immutable audit log entries for role changes and admin bootstrap events."""
+    user_service = UserService()
+    return user_service.list_admin_audit_logs(limit=limit)
 
 
 @router.get("/system")

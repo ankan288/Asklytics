@@ -30,7 +30,12 @@ export function AuditDrawer({ audit, rawSql }: AuditDrawerProps) {
 
   const sqlToDisplay = audit?.sanitized_sql || rawSql || "";
   const verification = audit?.verification;
-  const isVerified = verification ? verification.verified : true;
+  const hasVerification = Boolean(verification);
+  const isVerified = Boolean(verification?.verified);
+  const sqlDialect = audit?.sql_dialect || "SQLite";
+  const isAstValidated = Boolean(audit?.sanitized_sql);
+  const hasReadOnlyConfirm = Boolean(audit?.is_read_only);
+  const rowLimit = audit?.row_limit;
 
   const handleCopy = () => {
     if (!sqlToDisplay) return;
@@ -47,19 +52,29 @@ export function AuditDrawer({ audit, rawSql }: AuditDrawerProps) {
         className="w-full flex items-center justify-between px-4 py-3 text-left hover:bg-slate-900/40 transition-colors"
       >
         <div className="flex items-center gap-2.5">
-          <div className={`p-1.5 rounded-lg ${isVerified ? "bg-emerald-500/10 text-emerald-400" : "bg-amber-500/10 text-amber-400"}`}>
+          <div className={`p-1.5 rounded-lg ${
+            !hasVerification
+              ? "bg-slate-800/80 text-slate-400"
+              : isVerified
+              ? "bg-emerald-500/10 text-emerald-400"
+              : "bg-amber-500/10 text-amber-400"
+          }`}>
             <ShieldCheck size={16} />
           </div>
           <div>
             <div className="flex items-center gap-2">
               <span className="text-xs font-medium text-slate-200">How I got this</span>
-              {verification?.badge && (
+              {verification?.badge ? (
                 <span className={`text-[10px] px-2 py-0.5 rounded-full font-medium ${
                   isVerified
                     ? "bg-emerald-500/15 text-emerald-300 border border-emerald-500/30"
                     : "bg-amber-500/15 text-amber-300 border border-amber-500/30"
                 }`}>
                   {verification.badge}
+                </span>
+              ) : (
+                <span className="text-[10px] px-2 py-0.5 rounded-full font-medium bg-slate-800 text-slate-400 border border-slate-700">
+                  Verification Unavailable
                 </span>
               )}
             </div>
@@ -164,7 +179,9 @@ export function AuditDrawer({ audit, rawSql }: AuditDrawerProps) {
                 ) : (
                   <div className="text-xs text-slate-400 flex items-center gap-2 p-3 bg-slate-900/40 rounded-lg">
                     <Info size={14} className="text-slate-500" />
-                    All assertions are grounded directly in returned rows without discrepancies.
+                    {hasVerification
+                      ? (verification?.verified_summary || "Verification checks ran; no specific numeric assertions were flagged.")
+                      : "Claim verification telemetry is unavailable for this response."}
                   </div>
                 )}
               </div>
@@ -174,7 +191,9 @@ export function AuditDrawer({ audit, rawSql }: AuditDrawerProps) {
             {activeTab === "sql" && (
               <div className="space-y-2">
                 <div className="flex items-center justify-between">
-                  <span className="text-xs text-slate-400 font-mono">AST-Validated SQLite Query</span>
+                  <span className="text-xs text-slate-400 font-mono">
+                    {isAstValidated ? `AST-Validated ${sqlDialect} Query` : `SQL Query (${sqlDialect} — Telemetry Pending)`}
+                  </span>
                   <button
                     onClick={handleCopy}
                     className="flex items-center gap-1.5 text-xs text-indigo-400 hover:text-indigo-300 transition-colors px-2 py-1 bg-indigo-950/40 rounded border border-indigo-900/40"
@@ -184,12 +203,18 @@ export function AuditDrawer({ audit, rawSql }: AuditDrawerProps) {
                   </button>
                 </div>
                 <pre className="p-3 bg-slate-900 border border-slate-800 rounded-lg text-emerald-400 text-xs font-mono overflow-x-auto leading-relaxed">
-                  {sqlToDisplay}
+                  {sqlToDisplay || "-- No SQL recorded for this response --"}
                 </pre>
                 <div className="flex flex-wrap gap-2 text-[10px] text-slate-400 mt-2">
-                  <span className="px-2 py-0.5 bg-slate-800/80 rounded">✓ Read-Only Driver Mode</span>
-                  <span className="px-2 py-0.5 bg-slate-800/80 rounded">✓ Enforced LIMIT 1000</span>
-                  <span className="px-2 py-0.5 bg-slate-800/80 rounded">✓ Whitelisted Schema Tables</span>
+                  <span className={`px-2 py-0.5 rounded ${hasReadOnlyConfirm ? "bg-emerald-950/50 text-emerald-300 border border-emerald-500/20" : "bg-slate-800/80 text-slate-400"}`}>
+                    {audit ? (hasReadOnlyConfirm ? "✓ Read-Only Driver Mode" : "⚠ Read-Only Mode Unconfirmed") : "• Read-Only Status Unavailable"}
+                  </span>
+                  <span className={`px-2 py-0.5 rounded ${rowLimit ? "bg-slate-800/80 text-slate-300" : "bg-slate-800/80 text-slate-400"}`}>
+                    {rowLimit ? `✓ Enforced LIMIT ${rowLimit}` : "• Row Limit Unavailable"}
+                  </span>
+                  <span className={`px-2 py-0.5 rounded ${isAstValidated ? "bg-slate-800/80 text-slate-300" : "bg-slate-800/80 text-slate-400"}`}>
+                    {isAstValidated ? "✓ Whitelisted Schema Tables" : "• AST Audit Unavailable"}
+                  </span>
                 </div>
               </div>
             )}
@@ -201,25 +226,25 @@ export function AuditDrawer({ audit, rawSql }: AuditDrawerProps) {
                   <div className="p-3 rounded-lg bg-slate-900/60 border border-slate-800">
                     <p className="text-slate-500 text-[11px]">Execution Latency</p>
                     <p className="text-slate-200 font-mono font-semibold text-sm mt-0.5">
-                      {audit?.execution_time_ms ?? 0} ms
+                      {audit?.execution_time_ms != null ? `${audit.execution_time_ms} ms` : "N/A"}
                     </p>
                   </div>
                   <div className="p-3 rounded-lg bg-slate-900/60 border border-slate-800">
                     <p className="text-slate-500 text-[11px]">Rows Scanned</p>
                     <p className="text-slate-200 font-mono font-semibold text-sm mt-0.5">
-                      {audit?.rows_scanned ?? 0}
+                      {audit?.rows_scanned != null ? audit.rows_scanned : "N/A"}
                     </p>
                   </div>
                   <div className="p-3 rounded-lg bg-slate-900/60 border border-slate-800">
                     <p className="text-slate-500 text-[11px]">Confidence Level</p>
-                    <p className="text-emerald-400 font-mono font-semibold text-sm mt-0.5">
-                      {Math.round((audit?.confidence_score ?? 0.95) * 100)}%
+                    <p className={`${audit?.confidence_score != null ? "text-emerald-400" : "text-slate-400"} font-mono font-semibold text-sm mt-0.5`}>
+                      {audit?.confidence_score != null ? `${Math.round(audit.confidence_score * 100)}%` : "N/A"}
                     </p>
                   </div>
                   <div className="p-3 rounded-lg bg-slate-900/60 border border-slate-800">
                     <p className="text-slate-500 text-[11px]">Security Mode</p>
-                    <p className="text-indigo-300 font-mono font-semibold text-sm mt-0.5">
-                      AST Guarded
+                    <p className={`${isAstValidated && hasReadOnlyConfirm ? "text-indigo-300" : "text-slate-400"} font-mono font-semibold text-sm mt-0.5`}>
+                      {isAstValidated && hasReadOnlyConfirm ? `AST Guarded (${sqlDialect})` : "Unavailable"}
                     </p>
                   </div>
                 </div>

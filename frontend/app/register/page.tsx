@@ -6,6 +6,7 @@ import { motion } from "framer-motion";
 import { BarChart2, Mail, Lock, ArrowRight, AlertCircle, Loader2 } from "lucide-react";
 import dynamic from "next/dynamic";
 import { useAuth } from "@/hooks/useAuth";
+import { sanitizeRedirectPath } from "@/lib/utils";
 
 const LightRays = dynamic(() => import("@/components/ui/LightRays"), { ssr: false });
 
@@ -39,7 +40,7 @@ export default function RegisterPage() {
     try {
       await signup(email, password);
       const params = typeof window !== "undefined" ? new URLSearchParams(window.location.search) : null;
-      const redirectUrl = params?.get("redirect") || "/dashboard";
+      const redirectUrl = sanitizeRedirectPath(params?.get("redirect"));
       router.push(redirectUrl);
     } catch (err: any) {
       setError(err.message || "Registration failed. Please try again.");

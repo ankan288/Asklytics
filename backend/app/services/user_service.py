@@ -3,6 +3,7 @@ User service - Identity and session management with dedicated auth database.
 Stores only SHA-256 hashes of bearer credentials, handles refresh token rotation,
 legacy password rehashing, and fail-closed revocation enforcement.
 """
+import json
 import sqlite3
 import uuid
 import logging
@@ -10,6 +11,8 @@ import hashlib
 from datetime import datetime, timedelta
 from typing import Dict, Optional, List, Any
 from app.config import get_settings
+from app.database.init_auth_tables import connect_auth_db
+from app.database.connection import remove_inmemory
 from app.services.auth_service import AuthService
 
 logger = logging.getLogger(__name__)
@@ -22,11 +25,9 @@ class UserService:
         self.settings = get_settings()
 
     def _get_connection(self) -> sqlite3.Connection:
-        """Get connection to dedicated authentication database."""
+        """Get connection to dedicated authentication database (WAL + busy_timeout)."""
         auth_db_path = getattr(self.settings, "auth_db_path", "./auth.db") or "./auth.db"
-        conn = sqlite3.connect(auth_db_path)
-        conn.row_factory = sqlite3.Row
-        return conn
+        return connect_auth_db(auth_db_path, row_factory=True)
 
     def create_user(self, email: str, hashed_password: str, role: str = "user") -> str:
         """Create a new user with specified role."""
@@ -288,3 +289,190 @@ class UserService:
                     conn.close()
                 except Exception:
                     pass
+
+    # ─── Admin Audit Trail ─────────────────────────────────────────────────
+
+    def record_admin_audit(
+        self,
+        actor_user_id: Optional[str],
+        actor_email: str,
+        action: str,
+        target_user_id: Optional[str] = None,
+        target_email: Optional[str] = None,
+        old_value: Optional[str] = None,
+        new_value: Optional[str] = None,
+        details: Optional[str] = None,
+    ) -> str:
+        """Persist an immutable admin action entry in admin_audit_logs."""
+        audit_id = str(uuid.uuid4())
+        conn = self._get_connection()
+        try:
+            conn.execute(
+                """
+                INSERT INTO admin_audit_logs (
+                    audit_id, actor_user_id, actor_email, action,
+                    target_user_id, target_email, old_value, new_value, details
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    audit_id,
+                    actor_user_id,
+                    actor_email,
+                    action,
+                    target_user_id,
+                    target_email,
+                    old_value,
+                    new_value,
+                    details,
+                ),
+            )
+            conn.commit()
+            return audit_id
+        finally:
+            conn.close()
+
+    def list_admin_audit_logs(self, limit: int = 100) -> List[Dict[str, Any]]:
+        """List recent admin audit log entries in reverse chronological order."""
+        conn = self._get_connection()
+        try:
+            rows = conn.execute(
+                """
+                SELECT audit_id, actor_user_id, actor_email, action,
+                       target_user_id, target_email, old_value, new_value, details, created_at
+                FROM admin_audit_logs
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (max(1, min(int(limit), 500)),),
+            ).fetchall()
+            return [dict(r) for r in rows]
+        finally:
+            conn.close()
+
+    # ─── GDPR / Privacy Data Controls ──────────────────────────────────────
+
+    def export_user_data(self, user_id: str) -> Dict[str, Any]:
+        """Export all personal account data, conversations, sessions, and uploaded dataset metadata."""
+        conn = self._get_connection()
+        try:
+            user_row = conn.execute(
+                """
+                SELECT user_id, email, role, created_at, last_login, is_active
+                FROM users
+                WHERE user_id = ?
+                """,
+                (user_id,),
+            ).fetchone()
+            if not user_row:
+                raise ValueError("User not found")
+
+            conv_rows = conn.execute(
+                """
+                SELECT conversation_id, title, datasource_id, created_at, updated_at
+                FROM conversations
+                WHERE user_id = ?
+                ORDER BY updated_at DESC
+                """,
+                (user_id,),
+            ).fetchall()
+            conversations = []
+            for conv in conv_rows:
+                c_dict = dict(conv)
+                turn_rows = conn.execute(
+                    """
+                    SELECT turn_id, turn_number, user_prompt, sql_generated,
+                           insight_summary, data_limitations, execution_time_ms, created_at
+                    FROM conversation_turns
+                    WHERE conversation_id = ?
+                    ORDER BY turn_number ASC, turn_id ASC
+                    """,
+                    (conv["conversation_id"],),
+                ).fetchall()
+                c_dict["turns"] = [dict(t) for t in turn_rows]
+                conversations.append(c_dict)
+
+            session_rows = conn.execute(
+                """
+                SELECT session_id, datasource_id, history_json, created_at, last_used, expires_at
+                FROM analytics_sessions
+                WHERE user_id = ?
+                ORDER BY last_used DESC
+                """,
+                (user_id,),
+            ).fetchall()
+            analytics_sessions = []
+            for s in session_rows:
+                s_dict = dict(s)
+                try:
+                    s_dict["history"] = json.loads(s_dict.pop("history_json", "[]") or "[]")
+                except json.JSONDecodeError:
+                    s_dict["history"] = []
+                analytics_sessions.append(s_dict)
+
+            upload_rows = conn.execute(
+                """
+                SELECT datasource_id, table_name, original_filename, file_size, row_count, created_at
+                FROM uploaded_datasources
+                WHERE owner_user_id = ?
+                ORDER BY created_at DESC
+                """,
+                (user_id,),
+            ).fetchall()
+
+            return {
+                "exported_at": datetime.utcnow().isoformat() + "Z",
+                "profile": dict(user_row),
+                "conversations": conversations,
+                "analytics_sessions": analytics_sessions,
+                "uploaded_datasources": [dict(u) for u in upload_rows],
+            }
+        finally:
+            conn.close()
+
+    def delete_user_account_and_data(self, user_id: str) -> Dict[str, int]:
+        """Permanently delete a user's account, sessions, conversations, and uploaded datasets."""
+        conn = self._get_connection()
+        try:
+            user_row = conn.execute("SELECT user_id FROM users WHERE user_id = ?", (user_id,)).fetchone()
+            if not user_row:
+                raise ValueError("User not found")
+
+            upload_rows = conn.execute(
+                "SELECT datasource_id FROM uploaded_datasources WHERE owner_user_id = ?",
+                (user_id,),
+            ).fetchall()
+            datasource_ids = [r["datasource_id"] for r in upload_rows]
+
+            conv_rows = conn.execute(
+                "SELECT conversation_id FROM conversations WHERE user_id = ?",
+                (user_id,),
+            ).fetchall()
+            conv_ids = [r["conversation_id"] for r in conv_rows]
+            turns_deleted = 0
+            if conv_ids:
+                placeholders = ",".join("?" for _ in conv_ids)
+                cur = conn.execute(
+                    f"DELETE FROM conversation_turns WHERE conversation_id IN ({placeholders})",
+                    conv_ids,
+                )
+                turns_deleted = cur.rowcount
+
+            convs_deleted = conn.execute("DELETE FROM conversations WHERE user_id = ?", (user_id,)).rowcount
+            analytics_deleted = conn.execute("DELETE FROM analytics_sessions WHERE user_id = ?", (user_id,)).rowcount
+            sessions_deleted = conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,)).rowcount
+            users_deleted = conn.execute("DELETE FROM users WHERE user_id = ?", (user_id,)).rowcount
+            conn.commit()
+        finally:
+            conn.close()
+
+        for ds_id in datasource_ids:
+            remove_inmemory(ds_id)
+
+        return {
+            "users_deleted": users_deleted,
+            "auth_sessions_deleted": sessions_deleted,
+            "analytics_sessions_deleted": analytics_deleted,
+            "conversations_deleted": convs_deleted,
+            "conversation_turns_deleted": turns_deleted,
+            "datasources_deleted": len(datasource_ids),
+        }

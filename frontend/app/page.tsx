@@ -7,7 +7,7 @@ export const metadata: Metadata = {
   openGraph: {
     title: "Asklytics — Verifiable Conversational BI & Analytics Platform",
     description: "Transform business questions into AST-guarded SQL, mathematically verified insights, and interactive charts in seconds.",
-    url: "https://asklytics.io",
+    url: "/",
     siteName: "Asklytics",
     type: "website",
   },

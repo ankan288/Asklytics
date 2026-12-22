@@ -50,7 +50,8 @@ class AuditMetadata(BaseModel):
     truncated: bool = False
     row_limit: int = 1000
     is_read_only: bool = True
-    confidence_score: float = 0.95
+    sql_dialect: str = "SQLite"
+    confidence_score: Optional[float] = None
     assumptions: List[str] = []
     chart_corrections: List[str] = []
     verification: Optional[VerificationResult] = None

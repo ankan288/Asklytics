@@ -129,26 +129,44 @@ export default function CookiePolicyPage() {
                   <tr>
                     <td className="p-3 font-mono text-indigo-300">asklytics_cookie_consent</td>
                     <td className="p-3 text-emerald-400 font-medium">Essential</td>
-                    <td className="p-3">Stores your consent preference (`accepted` or `essential`).</td>
-                    <td className="p-3">1 Year</td>
+                    <td className="p-3">Stores your consent preference (<code>accepted</code> or <code>essential</code>) in localStorage.</td>
+                    <td className="p-3">Persistent (until reset)</td>
                   </tr>
                   <tr>
-                    <td className="p-3 font-mono text-indigo-300">asklytics_session_id</td>
+                    <td className="p-3 font-mono text-indigo-300">asklytics_cookie_consent_timestamp</td>
                     <td className="p-3 text-emerald-400 font-medium">Essential</td>
-                    <td className="p-3">Maintains conversation continuity and isolated table registry.</td>
-                    <td className="p-3">Session</td>
+                    <td className="p-3">ISO-8601 timestamp recording when consent was saved.</td>
+                    <td className="p-3">Persistent (until reset)</td>
                   </tr>
                   <tr>
                     <td className="p-3 font-mono text-indigo-300">asklytics_token</td>
                     <td className="p-3 text-emerald-400 font-medium">Essential</td>
-                    <td className="p-3">JWT Bearer token validating authenticated requests.</td>
-                    <td className="p-3">7 Days</td>
+                    <td className="p-3">Short-lived JWT Bearer access token authenticating API requests.</td>
+                    <td className="p-3">60 Minutes</td>
                   </tr>
                   <tr>
-                    <td className="p-3 font-mono text-indigo-300">theme / dark_mode</td>
+                    <td className="p-3 font-mono text-indigo-300">asklytics_refresh_token</td>
+                    <td className="p-3 text-emerald-400 font-medium">Essential</td>
+                    <td className="p-3">Rotating refresh JWT used to renew short-lived access tokens.</td>
+                    <td className="p-3">7 Days (revoked on logout)</td>
+                  </tr>
+                  <tr>
+                    <td className="p-3 font-mono text-indigo-300">asklytics_user</td>
+                    <td className="p-3 text-emerald-400 font-medium">Essential</td>
+                    <td className="p-3">Cached user profile metadata (ID, email, role) for UI navigation.</td>
+                    <td className="p-3">Session / Logout</td>
+                  </tr>
+                  <tr>
+                    <td className="p-3 font-mono text-indigo-300">bi_session_id</td>
+                    <td className="p-3 text-emerald-400 font-medium">Essential</td>
+                    <td className="p-3">Maintains multi-turn conversation state and filter continuity.</td>
+                    <td className="p-3">1 Hour (server TTL)</td>
+                  </tr>
+                  <tr>
+                    <td className="p-3 font-mono text-indigo-300">bi_datasource_id</td>
                     <td className="p-3 text-sky-400 font-medium">Functional</td>
-                    <td className="p-3">Preserves your visual dark theme and UI preferences.</td>
-                    <td className="p-3">Persistent</td>
+                    <td className="p-3">Remembers your currently selected dataset (default or uploaded CSV ID).</td>
+                    <td className="p-3">Persistent (until changed)</td>
                   </tr>
                 </tbody>
               </table>

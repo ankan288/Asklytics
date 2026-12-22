@@ -13,6 +13,7 @@ from app.database.connection import (
     get_inmemory,
     open_datasource_connection,
     assert_datasource_access,
+    get_postgres_connection,
 )
 from app.config import get_settings
 
@@ -51,6 +52,14 @@ _FORBIDDEN_FUNCTIONS = {
     "fts3_tokenizer",
     "eval",
     "char",
+    "pg_sleep",
+    "pg_read_file",
+    "pg_read_binary_file",
+    "pg_ls_dir",
+    "pg_stat_file",
+    "dblink",
+    "lo_import",
+    "lo_export",
 }
 
 # Strict allow-list for default analytics datasource
@@ -61,6 +70,9 @@ DENIED_TABLES: Set[str] = {
     "users",
     "sessions",
     "analytics_sessions",
+    "admin_audit_logs",
+    "uploaded_datasources",
+    "rate_limits",
     "conversations",
     "conversation_turns",
     "sqlite_sequence",
@@ -70,21 +82,58 @@ DENIED_TABLES: Set[str] = {
 _PRINTF_SPEC_RE = re.compile(r"%[-+ #0]*(\d+|\*)?(?:\.(\d+|\*))?[a-zA-Z]")
 
 
+def _is_postgres_default(datasource_id: str) -> bool:
+    """Return True when queries against the default datasource must route to PostgreSQL."""
+    return datasource_id == "default" and bool(get_settings().use_postgres)
+
+
 def get_schema_metadata(datasource_id: str = "default", user_id: Optional[str] = None) -> Tuple[List[str], Dict[str, Set[str]]]:
     """
-    Retrieves allowed tables and their respective column names.
+    Retrieves allowed tables and their respective column names (PostgreSQL or SQLite).
     Enforces datasource ownership when user_id is supplied.
     """
     allowed_tables = []
     columns_by_table: Dict[str, Set[str]] = {}
+
+    if _is_postgres_default(datasource_id):
+        conn = get_postgres_connection()
+        try:
+            cur = conn.cursor()
+            cur.execute(
+                """
+                SELECT table_name
+                FROM information_schema.tables
+                WHERE table_schema = 'public' AND table_type = 'BASE TABLE'
+                """
+            )
+            raw_tables = [r[0] for r in cur.fetchall()]
+            tables = [
+                t for t in raw_tables
+                if t.lower() in DEFAULT_ANALYTICS_TABLES and t.lower() not in DENIED_TABLES
+            ]
+            allowed_tables = [t.lower() for t in tables]
+            for t in tables:
+                cur.execute(
+                    """
+                    SELECT column_name
+                    FROM information_schema.columns
+                    WHERE table_schema = 'public' AND table_name = %s
+                    """,
+                    (t,),
+                )
+                columns_by_table[t.lower()] = {r[0].lower() for r in cur.fetchall()}
+            return allowed_tables, columns_by_table
+        finally:
+            conn.close()
 
     if datasource_id == "default":
         db_path = get_settings().db_path
         if not os.path.exists(db_path):
             return ["amazon_sales"], {"amazon_sales": set()}
         conn = sqlite3.connect(db_path)
+        should_close = True
     else:
-        conn = get_inmemory(datasource_id, user_id=user_id)
+        conn, should_close = open_datasource_connection(datasource_id, user_id=user_id)
         if conn is None:
             return [], {}
 
@@ -110,7 +159,7 @@ def get_schema_metadata(datasource_id: str = "default", user_id: Optional[str] =
             cur.execute(f'PRAGMA table_info("{t}")')
             columns_by_table[t.lower()] = {r[1].lower() for r in cur.fetchall()}
     finally:
-        if datasource_id == "default":
+        if should_close:
             conn.close()
 
     return allowed_tables, columns_by_table
@@ -199,8 +248,9 @@ def validate_and_sanitize_sql(
     if not sql:
         raise ValueError("Empty SQL query provided.")
 
+    dialect = "postgres" if _is_postgres_default(datasource_id) else "sqlite"
     try:
-        parsed = sqlglot.parse_one(sql, read="sqlite")
+        parsed = sqlglot.parse_one(sql, read=dialect)
     except Exception as e:
         raise ValueError(f"SQL syntax error during AST parsing: {e}")
 
@@ -279,10 +329,12 @@ def validate_and_sanitize_sql(
     if offset and offset > 0:
         parsed = parsed.offset(int(offset))
 
-    sanitized_sql = parsed.sql(dialect="sqlite")
+    dialect = "postgres" if _is_postgres_default(datasource_id) else "sqlite"
+    sanitized_sql = parsed.sql(dialect=dialect)
 
     ast_metadata = {
         "tables": referenced_tables,
+        "sql_dialect": "PostgreSQL" if dialect == "postgres" else "SQLite",
         "is_aggregate": bool(list(parsed.find_all(exp.AggFunc))),
         "has_group_by": bool(parsed.args.get("group")),
         "has_order_by": bool(parsed.args.get("order")),
@@ -488,6 +540,42 @@ def execute_query(
     return rows
 
 
+def _execute_postgres_protected_sql(sql_stmt: str) -> List[Dict[str, Any]]:
+    """
+    Execute validated SQL against PostgreSQL inside a strictly read-only transaction
+    with a 5-second statement_timeout and deterministic ROLLBACK cleanup.
+    """
+    conn = get_postgres_connection()
+    try:
+        conn.autocommit = False
+        cur = conn.cursor()
+        cur.execute("BEGIN READ ONLY")
+        cur.execute(f"SET LOCAL statement_timeout = '{int(MAX_EXECUTION_TIMEOUT_SECONDS * 1000)}ms'")
+        cur.execute(sql_stmt)
+        colnames = [d[0] for d in (cur.description or [])]
+        rows = [dict(zip(colnames, r)) for r in cur.fetchall()]
+        for row in rows:
+            for val in row.values():
+                if isinstance(val, str) and len(val) > MAX_SQL_TEXT_OUTPUT_BYTES:
+                    raise PermissionError(
+                        f"Security Alert: Query cell text length ({len(val):,}) exceeded safe bound ({MAX_SQL_TEXT_OUTPUT_BYTES:,})."
+                    )
+        return rows
+    except PermissionError:
+        raise
+    except Exception as e:
+        msg = str(e)
+        if "statement timeout" in msg.lower():
+            raise TimeoutError(f"Query execution timed out (exceeded {MAX_EXECUTION_TIMEOUT_SECONDS}s limit).")
+        raise ValueError(f"PostgreSQL execution error: {msg}")
+    finally:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        conn.close()
+
+
 def execute_query_with_telemetry(
     sql: str,
     datasource_id: str = "default",
@@ -496,24 +584,54 @@ def execute_query_with_telemetry(
     offset: int = 0,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """
-    Validates SQL via AST + text bounds, checks datasource ownership, executes on a read-only
-    SQLite connection through _execute_protected_sql, and computes exact counts on truncation.
+    Validates SQL via AST + text bounds, checks datasource ownership, executes on PostgreSQL (when
+    USE_POSTGRES=true) or a read-only SQLite connection, and computes exact counts on truncation.
     """
     if user_id is not None:
         assert_datasource_access(datasource_id, user_id)
+
+    is_pg = _is_postgres_default(datasource_id)
+    dialect = "postgres" if is_pg else "sqlite"
 
     sanitized_sql, ast_metadata = validate_and_sanitize_sql(
         sql, datasource_id, user_id=user_id, max_limit=max_limit, offset=offset
     )
 
     effective_limit = ast_metadata.get("limit_applied", max_limit)
-    parsed_for_probe = sqlglot.parse_one(sanitized_sql, read="sqlite")
+    parsed_for_probe = sqlglot.parse_one(sanitized_sql, read=dialect)
     if effective_limit == max_limit and offset == 0:
-        exec_sql = parsed_for_probe.copy().limit(max_limit + 1).sql(dialect="sqlite")
+        exec_sql = parsed_for_probe.copy().limit(max_limit + 1).sql(dialect=dialect)
     else:
         exec_sql = sanitized_sql
 
     start_time = time.perf_counter()
+    if is_pg:
+        raw_rows = _execute_postgres_protected_sql(exec_sql)
+        truncated = (offset == 0 and len(raw_rows) > max_limit) or offset > 0
+        rows = raw_rows[:max_limit] if len(raw_rows) > max_limit else raw_rows
+        total_rows_available = len(rows)
+        if truncated:
+            base_no_limit = sqlglot.parse_one(sanitized_sql, read=dialect)
+            base_no_limit.set("limit", None)
+            base_no_limit.set("offset", None)
+            count_sql = f"SELECT COUNT(*) AS cnt FROM ({base_no_limit.sql(dialect=dialect)}) AS _cnt_sub"
+            cnt_rows = _execute_postgres_protected_sql(count_sql)
+            total_rows_available = int(cnt_rows[0]["cnt"]) if cnt_rows else len(rows)
+            truncated = total_rows_available > (offset + len(rows)) or offset > 0
+        elapsed_ms = round((time.perf_counter() - start_time) * 1000, 2)
+        return rows, {
+            "sanitized_sql": sanitized_sql,
+            "execution_time_ms": elapsed_ms,
+            "rows_scanned": len(rows),
+            "total_rows_available": total_rows_available,
+            "truncated": truncated,
+            "row_limit": max_limit,
+            "offset": offset,
+            "is_read_only": True,
+            "sql_dialect": "PostgreSQL",
+            "ast_metadata": ast_metadata,
+        }
+
     conn, should_close = _open_analytics_conn(datasource_id, user_id)
 
     try:
@@ -542,6 +660,7 @@ def execute_query_with_telemetry(
             "row_limit": max_limit,
             "offset": offset,
             "is_read_only": True,
+            "sql_dialect": "SQLite",
             "ast_metadata": ast_metadata,
         }
         return rows, telemetry
@@ -565,8 +684,11 @@ def compute_exact_kpi_totals(
     if user_id is not None:
         assert_datasource_access(datasource_id, user_id)
 
+    is_pg = _is_postgres_default(datasource_id)
+    dialect = "postgres" if is_pg else "sqlite"
+
     sanitized_sql, _ = validate_and_sanitize_sql(sql, datasource_id, user_id=user_id)
-    base_no_limit = sqlglot.parse_one(sanitized_sql, read="sqlite")
+    base_no_limit = sqlglot.parse_one(sanitized_sql, read=dialect)
     base_no_limit.set("limit", None)
     base_no_limit.set("offset", None)
 
@@ -575,7 +697,14 @@ def compute_exact_kpi_totals(
         return {}
 
     agg_exprs = ", ".join(f'SUM("{c}") AS "{c}"' for c in safe_cols)
-    agg_sql = f"SELECT {agg_exprs} FROM ({base_no_limit.sql(dialect='sqlite')}) AS _kpi_sub"
+    agg_sql = f"SELECT {agg_exprs} FROM ({base_no_limit.sql(dialect=dialect)}) AS _kpi_sub"
+
+    if is_pg:
+        rows = _execute_postgres_protected_sql(agg_sql)
+        if not rows:
+            return {}
+        row = rows[0]
+        return {c: round(float(row[c]), 2) for c in safe_cols if row.get(c) is not None}
 
     conn, should_close = _open_analytics_conn(datasource_id, user_id)
     try:

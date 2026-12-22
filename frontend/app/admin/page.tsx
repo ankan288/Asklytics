@@ -25,6 +25,8 @@ export default function AdminPage() {
   const [stats, setStats] = useState<any>(null);
   const [system, setSystem] = useState<any>(null);
   const [userList, setUserList] = useState<any[]>([]);
+  const [auditLogs, setAuditLogs] = useState<any[]>([]);
+  const [updatingRoleId, setUpdatingRoleId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [forbidden, setForbidden] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -69,10 +71,42 @@ export default function AdminPage() {
         const usersData = await usersRes.json();
         setUserList(usersData);
       }
+
+      // 4. Fetch Admin Audit Logs
+      const auditRes = await fetch(`${API_BASE}/admin/audit-logs`, { headers });
+      if (auditRes.ok) {
+        const auditData = await auditRes.json();
+        setAuditLogs(auditData);
+      }
     } catch (err: any) {
       setError(err.message || "Failed to load admin data");
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleRoleChange = async (targetUserId: string, nextRole: string) => {
+    if (!accessToken) return;
+    setUpdatingRoleId(targetUserId);
+    setError(null);
+    try {
+      const res = await fetch(`${API_BASE}/admin/users/${targetUserId}/role`, {
+        method: "PUT",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${accessToken}`,
+        },
+        body: JSON.stringify({ role: nextRole }),
+      });
+      if (!res.ok) {
+        const errBody = await res.json().catch(() => ({}));
+        throw new Error(errBody.detail || "Failed to update role");
+      }
+      await fetchAdminData();
+    } catch (err: any) {
+      setError(err.message || "Failed to update role");
+    } finally {
+      setUpdatingRoleId(null);
     }
   };
 
@@ -109,10 +143,13 @@ export default function AdminPage() {
           <p className="text-xs text-slate-400 leading-relaxed mb-6">
             Your account (<span className="text-white font-medium">{user?.email}</span>) does not currently have administrative permissions.
           </p>
-          <div className="p-3.5 rounded-xl bg-slate-950/60 border border-white/5 text-[11px] text-slate-400 mb-6 text-left">
-            💡 <strong>Tip for Local Testing:</strong> Upgrade your account role in the database or via SQLite CLI:
-            <code className="block mt-1 text-indigo-300 font-mono">
-              UPDATE users SET role = &apos;admin&apos; WHERE email = &apos;{user?.email}&apos;;
+          <div className="p-3.5 rounded-xl bg-slate-950/60 border border-white/5 text-[11px] text-slate-400 mb-6 text-left space-y-2">
+            <p>
+              💡 <strong>First Admin Bootstrap:</strong> Configure <code className="text-indigo-300 font-mono">ADMIN_BOOTSTRAP_EMAIL</code> &amp;{" "}
+              <code className="text-indigo-300 font-mono">ADMIN_BOOTSTRAP_PASSWORD</code> in <code className="font-mono">.env</code> or run the built-in CLI:
+            </p>
+            <code className="block text-indigo-300 font-mono break-all">
+              python -m app.database.init_auth_tables --create-admin --email {user?.email}
             </code>
           </div>
           <Link
@@ -267,21 +304,81 @@ export default function AdminPage() {
                     <tr key={u.user_id} className="hover:bg-white/5">
                       <td className="p-3 font-medium text-white">{u.email}</td>
                       <td className="p-3">
-                        <span
-                          className={`px-2 py-0.5 rounded-full font-semibold text-[10px] ${
-                            u.role === "admin"
-                              ? "bg-purple-500/20 text-purple-300 border border-purple-500/30"
-                              : "bg-slate-800 text-slate-300 border border-white/10"
-                          }`}
-                        >
-                          {u.role || "user"}
-                        </span>
+                        <div className="flex items-center gap-2">
+                          <span
+                            className={`px-2 py-0.5 rounded-full font-semibold text-[10px] ${
+                              u.role === "admin"
+                                ? "bg-purple-500/20 text-purple-300 border border-purple-500/30"
+                                : "bg-slate-800 text-slate-300 border border-white/10"
+                            }`}
+                          >
+                            {u.role || "user"}
+                          </span>
+                          <select
+                            aria-label={`Change role for ${u.email}`}
+                            value={u.role || "user"}
+                            disabled={updatingRoleId === u.user_id || u.user_id === user?.id}
+                            onChange={(e) => handleRoleChange(u.user_id, e.target.value)}
+                            className="bg-slate-950 border border-white/10 rounded px-1.5 py-0.5 text-[10px] text-slate-300 disabled:opacity-40"
+                          >
+                            <option value="user">user</option>
+                            <option value="admin">admin</option>
+                          </select>
+                        </div>
                       </td>
                       <td className="p-3">
                         <span className="text-emerald-400 font-medium">Active</span>
                       </td>
                       <td className="p-3 text-slate-400">{new Date(u.created_at).toLocaleDateString()}</td>
                       <td className="p-3 text-slate-400">{u.last_login ? new Date(u.last_login).toLocaleDateString() : "Never"}</td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        {/* Admin Role-Change & Bootstrap Audit Trail */}
+        <div className="p-6 rounded-2xl bg-slate-900/40 border border-white/10 backdrop-blur-md mt-8">
+          <h3 className="text-base font-bold text-white mb-4 flex items-center gap-2">
+            <ShieldAlert size={18} className="text-indigo-400" />
+            Admin Role-Change &amp; Bootstrap Audit Trail
+          </h3>
+          <div className="overflow-x-auto rounded-xl border border-white/5">
+            <table className="w-full text-left text-xs">
+              <thead className="bg-slate-950/80 text-slate-300 border-b border-white/10">
+                <tr>
+                  <th className="p-3 font-semibold">Timestamp</th>
+                  <th className="p-3 font-semibold">Actor</th>
+                  <th className="p-3 font-semibold">Action</th>
+                  <th className="p-3 font-semibold">Target User</th>
+                  <th className="p-3 font-semibold">Transition</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-white/5 text-slate-300">
+                {auditLogs.length === 0 ? (
+                  <tr>
+                    <td colSpan={5} className="p-4 text-center text-slate-400">
+                      No administrative audit events recorded yet.
+                    </td>
+                  </tr>
+                ) : (
+                  auditLogs.map((log) => (
+                    <tr key={log.audit_id} className="hover:bg-white/5">
+                      <td className="p-3 text-slate-400 font-mono text-[11px]">
+                        {log.created_at ? new Date(log.created_at).toLocaleString() : "N/A"}
+                      </td>
+                      <td className="p-3 text-white">{log.actor_email}</td>
+                      <td className="p-3">
+                        <span className="px-2 py-0.5 rounded bg-indigo-500/15 text-indigo-300 border border-indigo-500/30 font-mono text-[10px]">
+                          {log.action}
+                        </span>
+                      </td>
+                      <td className="p-3 text-slate-300">{log.target_email || log.target_user_id || "—"}</td>
+                      <td className="p-3 font-mono text-[11px] text-slate-300">
+                        {log.old_value || "—"} → <span className="text-emerald-400">{log.new_value || "—"}</span>
+                      </td>
                     </tr>
                   ))
                 )}

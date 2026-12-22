@@ -164,10 +164,7 @@ async def logout(
     return {"status": "logged out", "revoked": revoked_any, "message": "Session revoked successfully"}
 
 
-@router.get("/me", response_model=UserProfile)
-async def get_current_user(request: Request):
-    """Get current user info (requires valid, unrevoked access token)."""
-    user_service = UserService()
+def _resolve_authenticated_user_id(request: Request, user_service: UserService) -> str:
     user_id = getattr(request.state, "user_id", None)
     if not user_id:
         auth_header = request.headers.get("Authorization", "")
@@ -176,9 +173,16 @@ async def get_current_user(request: Request):
             payload = AuthService.verify_token_payload(token, token_type="access")
             if payload and not user_service.is_session_revoked(token, session_id=payload.get("sid")):
                 user_id = payload.get("sub")
-
     if not user_id:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Not authenticated")
+    return user_id
+
+
+@router.get("/me", response_model=UserProfile)
+async def get_current_user(request: Request):
+    """Get current user info (requires valid, unrevoked access token)."""
+    user_service = UserService()
+    user_id = _resolve_authenticated_user_id(request, user_service)
 
     user = user_service.get_user_by_id(user_id)
     if not user:
@@ -191,3 +195,27 @@ async def get_current_user(request: Request):
         created_at=user["created_at"],
         last_login=user["last_login"]
     )
+
+
+@router.get("/my-data/export")
+async def export_my_data(request: Request):
+    """Export the authenticated user's profile, conversations, sessions, and upload metadata."""
+    user_service = UserService()
+    user_id = _resolve_authenticated_user_id(request, user_service)
+    try:
+        return user_service.export_user_data(user_id)
+    except ValueError:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+
+
+@router.delete("/account")
+async def delete_my_account(request: Request):
+    """Erase the authenticated user's account and all associated sessions, chats, and uploads."""
+    user_service = UserService()
+    user_id = _resolve_authenticated_user_id(request, user_service)
+    try:
+        summary = user_service.delete_user_account_and_data(user_id)
+        logger.info(f"User {user_id} completed self-service account erasure: {summary}")
+        return {"status": "deleted", "summary": summary}
+    except ValueError:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")

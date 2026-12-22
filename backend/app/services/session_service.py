@@ -6,6 +6,7 @@ import sqlite3
 import logging
 from typing import Optional
 from app.config import get_settings
+from app.database.init_auth_tables import connect_auth_db
 
 logger = logging.getLogger(__name__)
 SESSION_TTL = 3600  # 1 hour
@@ -14,8 +15,7 @@ MAX_HISTORY = 10    # keep last 10 turns per session
 
 def _get_conn() -> sqlite3.Connection:
     auth_db = getattr(get_settings(), "auth_db_path", "./auth.db") or "./auth.db"
-    conn = sqlite3.connect(auth_db, check_same_thread=False)
-    conn.row_factory = sqlite3.Row
+    conn = connect_auth_db(auth_db, row_factory=True)
     conn.execute("""
         CREATE TABLE IF NOT EXISTS analytics_sessions (
             session_id TEXT PRIMARY KEY,

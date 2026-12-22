@@ -98,8 +98,15 @@ async function apiFetch<T>(path: string, options: RequestInit = {}, _isRetry = f
     headers,
   })
 
-  // Handle 401 with single-flight automatic token refresh + single retry (skip for /auth/* endpoints)
-  if (res.status === 401 && !_isRetry && !path.startsWith("/auth/")) {
+const PUBLIC_AUTH_PATHS = new Set([
+  "/auth/login",
+  "/auth/register",
+  "/auth/refresh",
+  "/auth/logout",
+]);
+
+  // Handle 401 with single-flight automatic token refresh + single retry (skip for public /auth/* login/register/refresh/logout endpoints)
+  if (res.status === 401 && !_isRetry && !PUBLIC_AUTH_PATHS.has(path)) {
     const newToken = await performSingleFlightRefresh()
     if (newToken) {
       return apiFetch<T>(path, options, true)
@@ -352,4 +359,23 @@ export async function uploadCsv(
 
 export async function deleteSession(sessionId: string): Promise<void> {
   await apiFetch<void>(`/sessions/${sessionId}`, { method: "DELETE" })
+}
+
+export async function exportMyData(): Promise<Record<string, unknown>> {
+  return apiFetch<Record<string, unknown>>("/auth/my-data/export")
+}
+
+export async function deleteMyAccount(): Promise<{ status: string; summary: Record<string, number> }> {
+  const res = await apiFetch<{ status: string; summary: Record<string, number> }>("/auth/account", {
+    method: "DELETE",
+  })
+  setAuthToken(null)
+  if (typeof window !== "undefined") {
+    localStorage.removeItem("asklytics_token")
+    localStorage.removeItem("asklytics_refresh_token")
+    localStorage.removeItem("asklytics_user")
+    localStorage.removeItem("bi_session_id")
+    localStorage.removeItem("bi_datasource_id")
+  }
+  return res
 }

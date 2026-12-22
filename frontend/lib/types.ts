@@ -46,6 +46,7 @@ export interface AuditMetadata {
   truncated?: boolean;
   row_limit?: number;
   is_read_only: boolean;
+  sql_dialect?: string;
   confidence_score?: number;
   assumptions?: string[];
   chart_corrections?: string[];

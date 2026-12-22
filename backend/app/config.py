@@ -54,6 +54,12 @@ class Settings(BaseSettings):
     port: int = 8000
     environment: str = "development"  # development, staging, production
 
+    # Initial Admin Bootstrap & Retention Controls
+    admin_bootstrap_email: str = ""
+    admin_bootstrap_password: str = ""
+    data_retention_days: int = 30
+    uploads_retention_hours: int = 24
+
     model_config = {"env_file": ".env", "extra": "ignore"}
 
 

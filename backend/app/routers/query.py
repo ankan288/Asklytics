@@ -234,6 +234,7 @@ def query(
         truncated=is_truncated,
         row_limit=telemetry.get("row_limit", 1000),
         is_read_only=telemetry.get("is_read_only", True),
+        sql_dialect=telemetry.get("sql_dialect", "SQLite"),
         confidence_score=dynamic_confidence,
         assumptions=dynamic_assumptions,
         chart_corrections=chart_corrections,

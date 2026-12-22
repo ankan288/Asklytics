@@ -1,11 +1,58 @@
 "use client";
 
+import { useState } from "react";
 import Link from "next/link";
-import { ArrowLeft, Shield, Database, Lock, Eye, FileCheck, Globe, Cpu } from "lucide-react";
+import { useRouter } from "next/navigation";
+import { ArrowLeft, Shield, Database, Lock, Eye, FileCheck, Globe, Cpu, Download, Trash2, CheckCircle2, AlertTriangle } from "lucide-react";
 import { Footer } from "@/components/ui/Footer";
+import { useAuth } from "@/hooks/useAuth";
+import { exportMyData, deleteMyAccount } from "@/lib/api";
 
 export default function PrivacyPolicyPage() {
-  const lastUpdated = "November 16, 2026";
+  const lastUpdated = "December 22, 2026";
+  const router = useRouter();
+  const { user } = useAuth();
+  const [exporting, setExporting] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [actionStatus, setActionStatus] = useState<{ type: "success" | "error"; text: string } | null>(null);
+
+  const handleExport = async () => {
+    setExporting(true);
+    setActionStatus(null);
+    try {
+      const payload = await exportMyData();
+      const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "asklytics-my-data.json";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      setActionStatus({ type: "success", text: "Your personal data export (profile, conversations, sessions, and uploads) was downloaded." });
+    } catch (err: unknown) {
+      setActionStatus({ type: "error", text: err instanceof Error ? err.message : "Failed to export account data." });
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const handleDeleteAccount = async () => {
+    setDeleting(true);
+    setActionStatus(null);
+    try {
+      await deleteMyAccount();
+      setActionStatus({ type: "success", text: "Your account and all associated sessions, conversations, and uploads have been permanently deleted." });
+      setConfirmDelete(false);
+      setTimeout(() => router.push("/"), 1200);
+    } catch (err: unknown) {
+      setActionStatus({ type: "error", text: err instanceof Error ? err.message : "Failed to delete account." });
+    } finally {
+      setDeleting(false);
+    }
+  };
 
   return (
     <div className="min-h-screen bg-[#050810] text-slate-200 flex flex-col justify-between">
@@ -171,16 +218,90 @@ export default function PrivacyPolicyPage() {
               <li><strong className="text-white">Right to Rectification:</strong> You can update inaccurate account data or revoke cookie consent preferences.</li>
               <li><strong className="text-white">No Sale of Personal Data:</strong> We do not engage in the sale of personal information as defined by CCPA/CPRA.</li>
             </ul>
+
+            {/* Interactive Self-Service Controls */}
+            <div className="p-5 rounded-2xl bg-slate-900/70 border border-white/10 mt-6 space-y-4">
+              <div>
+                <h3 className="text-sm font-semibold text-white">Self-Service Privacy Controls</h3>
+                <p className="text-xs text-slate-400 mt-1">
+                  Exercise your data access and erasure rights directly against the backend API (`GET /auth/my-data/export` &amp; `DELETE /auth/account`).
+                </p>
+              </div>
+
+              {actionStatus && (
+                <div className={`p-3 rounded-xl text-xs flex items-center gap-2 border ${
+                  actionStatus.type === "success"
+                    ? "bg-emerald-500/10 border-emerald-500/30 text-emerald-300"
+                    : "bg-rose-500/10 border-rose-500/30 text-rose-300"
+                }`}>
+                  {actionStatus.type === "success" ? <CheckCircle2 size={15} /> : <AlertTriangle size={15} />}
+                  <span>{actionStatus.text}</span>
+                </div>
+              )}
+
+              {user ? (
+                <div className="flex flex-wrap items-center gap-3">
+                  <button
+                    onClick={handleExport}
+                    disabled={exporting}
+                    className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-xs font-medium transition-colors cursor-pointer"
+                  >
+                    <Download size={14} />
+                    {exporting ? "Exporting..." : "Export My Data (JSON)"}
+                  </button>
+
+                  {!confirmDelete ? (
+                    <button
+                      onClick={() => setConfirmDelete(true)}
+                      className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-rose-300 text-xs font-medium transition-colors cursor-pointer"
+                    >
+                      <Trash2 size={14} />
+                      Delete Account &amp; Data
+                    </button>
+                  ) : (
+                    <div className="flex items-center gap-2 bg-rose-950/50 border border-rose-500/40 px-3 py-1.5 rounded-xl">
+                      <span className="text-xs text-rose-200">Confirm permanent deletion?</span>
+                      <button
+                        onClick={handleDeleteAccount}
+                        disabled={deleting}
+                        className="px-3 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold cursor-pointer"
+                      >
+                        {deleting ? "Deleting..." : "Confirm Delete"}
+                      </button>
+                      <button
+                        onClick={() => setConfirmDelete(false)}
+                        className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="text-xs text-slate-400">
+                  <Link href="/login?redirect=/privacy" className="text-indigo-400 hover:text-indigo-300 underline font-medium">
+                    Sign in to your account
+                  </Link>{" "}
+                  to export your data as JSON or permanently delete your account and uploaded files.
+                </div>
+              )}
+            </div>
           </section>
 
           {/* Section 6 */}
           <section className="space-y-4">
             <h2 className="text-xl font-bold text-white flex items-center gap-2.5 border-b border-white/10 pb-2">
-              6. Data Retention & Contact Information
+              6. Enforced Data Retention & Contact Information
             </h2>
             <p>
-              Session data is maintained only for the active lifecycle of your analytics session. Ephemeral uploads may be purged upon session termination or after 30 days of inactivity.
+              Asklytics automatically enforces data retention cutoffs via backend lifecycle cleanup routines (`purge_expired_data`) and authentication token expiry:
             </p>
+            <ul className="list-disc pl-6 space-y-1.5 text-slate-300 text-xs">
+              <li><strong className="text-white">Analytics Chat Sessions:</strong> Expire after <strong>1 hour</strong> of inactivity.</li>
+              <li><strong className="text-white">Uploaded CSV Workspaces:</strong> Ephemeral isolated SQLite datasets are automatically purged after <strong>24 hours</strong> (or immediately on account deletion).</li>
+              <li><strong className="text-white">Saved Conversation History:</strong> Automatically pruned after <strong>30 days</strong> of inactivity.</li>
+              <li><strong className="text-white">Access &amp; Refresh Credentials:</strong> Access JWTs expire after <strong>60 minutes</strong>; refresh JWTs expire after <strong>7 days</strong> and are server-revoked on logout.</li>
+            </ul>
             <p>
               For privacy-related questions, data export requests, or security disclosures, please contact our team at:
             </p>

@@ -4,7 +4,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from app.config import get_settings, validate_security_config
 from app.database.sample_db import seed_database
-from app.database.init_auth_tables import init_auth_tables
+from app.database.init_auth_tables import init_auth_tables, bootstrap_initial_admin, purge_expired_data
 from app.database.connection import init_postgres_pool
 from app.routers import session, query, upload, auth, conversation, admin
 from app.middleware.auth import AuthMiddleware
@@ -21,6 +21,8 @@ async def lifespan(app: FastAPI):
     logger.info("Starting up — initializing databases...")
     seed_database(settings.db_path)
     init_auth_tables()
+    bootstrap_initial_admin()
+    purge_expired_data()
     if settings.use_postgres:
         init_postgres_pool()
     logger.info("✅ All databases ready.")
@@ -62,14 +64,15 @@ app.include_router(upload.router)        # File uploads
 
 @app.get("/")
 def root():
+    frontend_origin = (settings.cors_origin or "").rstrip("/")
     return {
         "status": "online",
         "service": "Asklytics Backend API",
         "message": "Backend API is running successfully!",
-        "frontend_url": "http://localhost:3000",
-        "dashboard_url": "http://localhost:3000/dashboard",
-        "interactive_docs": "http://localhost:8000/docs",
-        "health_check": "http://localhost:8000/health",
+        "frontend_url": frontend_origin or "/",
+        "dashboard_url": f"{frontend_origin}/dashboard" if frontend_origin else "/dashboard",
+        "interactive_docs": "/docs",
+        "health_check": "/health",
         "security": {
             "ast_sanitization": "sqlglot",
             "rate_limiting": "enabled",
