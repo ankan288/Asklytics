@@ -8,6 +8,7 @@ This service handles JWT validation for API authentication.
 import jwt
 import hashlib
 import hmac
+from uuid import uuid4
 from argon2 import PasswordHasher, Type
 from argon2.exceptions import InvalidHashError, VerificationError
 import logging
@@ -68,6 +69,7 @@ class AuthService:
 
         payload = {
             "sub": user_id,
+            "jti": uuid4().hex,
             "type": "access",
             "iat": int(now.timestamp()),
             "exp": int(expire.timestamp()),
@@ -106,6 +108,7 @@ class AuthService:
 
         payload = {
             "sub": user_id,
+            "jti": uuid4().hex,
             "type": "refresh",
             "iat": int(now.timestamp()),
             "exp": int(expire.timestamp()),

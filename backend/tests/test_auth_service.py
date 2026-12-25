@@ -8,7 +8,8 @@ def test_password_hashing_and_verification():
     raw_password = "SecurePassword123!"
     hashed = AuthService.hash_password(raw_password)
 
-    assert ":" in hashed  # salt:hash format
+    assert hashed.startswith("$argon2id$")
+    assert AuthService.hash_password(raw_password) != hashed
     assert hashed != raw_password
 
     # Correct password verifies
