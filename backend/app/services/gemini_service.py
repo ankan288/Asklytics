@@ -3,7 +3,7 @@
 import json, logging, re
 import httpx
 from contextlib import contextmanager
-from app.services.circuit import Circuit
+from app.services.circuit import Circuit, CircuitOpen
 
 _groq = Circuit()
 _gemini = Circuit()
@@ -149,7 +149,9 @@ def _gemini_attempt(model_name):
     """Keep provider fallback outside the breaker so failures are recorded."""
     try:
         with _gemini.attempt():
-            yield
+            yield True
+    except CircuitOpen:
+        yield False
     except Exception as exc:
         logger.warning("Gemini %s unavailable (%s), trying next", model_name, type(exc).__name__)
 
@@ -161,7 +163,9 @@ def _call_llm(system: str, message: str) -> str:
     # Try Gemini first
     if settings.gemini_api_key:
         for model_name in ["gemini-3.5-flash-lite", "gemini-flash-latest", "gemini-2.0-flash-lite"]:
-            with _gemini_attempt(model_name):
+            with _gemini_attempt(model_name) as available:
+                if not available:
+                    break
                 from google import genai
                 from google.genai import types
                 client = genai.Client(api_key=settings.gemini_api_key)
