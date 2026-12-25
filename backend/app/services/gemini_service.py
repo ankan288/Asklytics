@@ -112,11 +112,12 @@ def _call_groq(system: str, message: str) -> str:
 
     try:
         from groq import Groq
-        client = Groq(api_key=settings.groq_api_key)
+        client = Groq(api_key=settings.groq_api_key, timeout=30.0, max_retries=1)
     except ImportError:
         from openai import OpenAI
         client = OpenAI(
             api_key=settings.groq_api_key,
+            timeout=30.0, max_retries=1,
             base_url="https://api.groq.com/openai/v1"
         )
 
@@ -148,7 +149,7 @@ def _call_llm(system: str, message: str) -> str:
             try:
                 from google import genai
                 from google.genai import types
-                client = genai.Client(api_key=settings.gemini_api_key)
+                client = genai.Client(api_key=settings.gemini_api_key, http_options=types.HttpOptions(timeout=30000))
                 response = client.models.generate_content(
                     model=model_name,
                     contents=message,

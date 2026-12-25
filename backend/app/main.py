@@ -1,5 +1,6 @@
 import logging
 from contextlib import asynccontextmanager
+from app.telemetry import RequestMetrics
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from app.config import get_settings
@@ -54,6 +55,9 @@ app.include_router(conversation.router)  # Conversation history
 app.include_router(session.router)       # Sessions
 app.include_router(query.router)         # Natural language queries
 app.include_router(upload.router)        # File uploads
+
+
+app.add_middleware(RequestMetrics)
 
 
 @app.get("/")
