@@ -60,11 +60,13 @@ def test_call_groq_fallback(monkeypatch):
     mock_response.choices = [mock_choice]
     mock_client.chat.completions.create.return_value = mock_response
 
-    monkeypatch.setattr(groq, "Groq", lambda api_key: mock_client)
+    constructor = MagicMock(return_value=mock_client)
+    monkeypatch.setattr(groq, "Groq", constructor)
 
     from app.config import get_settings
     settings = get_settings()
     monkeypatch.setattr(settings, "groq_api_key", "mock-groq-key")
 
     result = gemini_service._call_groq("System instructions", "User query")
+    constructor.assert_called_once_with(api_key="mock-groq-key", timeout=30.0, max_retries=1)
     assert '{"sql": "SELECT 1"}' in result
