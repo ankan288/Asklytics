@@ -1,0 +1,15 @@
+:8080 {
+  encode gzip
+  reverse_proxy web1:3000 web2:3000 {
+    lb_policy round_robin
+    health_uri /
+    health_interval 10s
+    health_timeout 4s
+    fail_duration 20s
+    max_fails 2
+    transport http {
+      dial_timeout 3s
+      response_header_timeout 90s
+    }
+  }
+}

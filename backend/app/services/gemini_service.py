@@ -2,6 +2,10 @@
    Supports Gemini (primary) with Groq fallback on failure."""
 import json, logging, re
 import httpx
+from app.services.circuit import Circuit
+
+_groq = Circuit()
+_gemini = Circuit()
 from app.config import get_settings
 
 logger = logging.getLogger(__name__)
@@ -123,14 +127,15 @@ def _call_groq(system: str, message: str) -> str:
     last_err = None
     for model_name in ["openai/gpt-oss-120b", "qwen/qwen3.8-27b", "llama-3.3-70b-versatile"]:
         try:
-            response = client.chat.completions.create(
-                model=model_name,
-                messages=[
-                    {"role": "system", "content": system},
-                    {"role": "user", "content": message}
-                ],
-                temperature=0.1
-            )
+            with _groq.attempt():
+                response = client.chat.completions.create(
+                    model=model_name,
+                    messages=[
+                        {"role": "system", "content": system},
+                        {"role": "user", "content": message}
+                    ],
+                    temperature=0.1
+                )
             return response.choices[0].message.content
         except Exception as e:
             last_err = e
@@ -149,14 +154,15 @@ def _call_llm(system: str, message: str) -> str:
                 from google import genai
                 from google.genai import types
                 client = genai.Client(api_key=settings.gemini_api_key)
-                response = client.models.generate_content(
-                    model=model_name,
-                    contents=message,
-                    config=types.GenerateContentConfig(
-                        system_instruction=system,
-                        temperature=0.1,
-                    ),
-                )
+                with _gemini.attempt():
+                    response = client.models.generate_content(
+                        model=model_name,
+                        contents=message,
+                        config=types.GenerateContentConfig(
+                            system_instruction=system,
+                            temperature=0.1,
+                        ),
+                    )
                 return response.text
             except Exception as e:
                 logger.warning(f"Gemini {model_name} failed, trying next: {e}")

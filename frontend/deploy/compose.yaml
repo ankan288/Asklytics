@@ -1,0 +1,14 @@
+name: asklytics-stage
+x-web: &web
+    image: asklytics-stage
+    restart: unless-stopped
+services:
+  web1: *web
+  web2: *web
+  edge:
+    image: caddy:2-alpine
+    ports:
+      - "127.0.0.1:${STAGE_PORT:-8180}:8080"
+    volumes:
+      - ./edge.caddy:/etc/caddy/Caddyfile:ro
+    depends_on: [web1, web2]

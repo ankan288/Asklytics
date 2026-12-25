@@ -1,0 +1,8 @@
+**
+!package*.json
+!next.config.*
+!.next/
+!.next/**
+.next/cache/
+!public/
+!public/**
