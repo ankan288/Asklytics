@@ -96,6 +96,7 @@ export default function LoginPage() {
           {/* Error Banner */}
           {error && (
             <motion.div
+              role="alert"
               initial={{ opacity: 0, y: -8 }}
               animate={{ opacity: 1, y: 0 }}
               className="relative mb-5 p-3.5 rounded-xl bg-red-500/15 border border-red-500/30 flex items-start gap-2.5 shadow-lg shadow-red-500/5"
@@ -111,7 +112,7 @@ export default function LoginPage() {
               <div className="relative">
                 <Mail size={15} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-white/40" />
                 <input
-                  type="email"
+                  type="email" autoComplete="email"
                   required
                   disabled={loading}
                   value={email}
@@ -133,7 +134,7 @@ export default function LoginPage() {
               <div className="relative">
                 <Lock size={15} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-white/40" />
                 <input
-                  type="password"
+                  type="password" autoComplete="current-password"
                   required
                   disabled={loading}
                   value={password}

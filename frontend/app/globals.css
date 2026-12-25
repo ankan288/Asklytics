@@ -20,3 +20,28 @@ body {
 ::-webkit-scrollbar-track { background: #1e293b; }
 ::-webkit-scrollbar-thumb { background: #475569; border-radius: 3px; }
 ::-webkit-scrollbar-thumb:hover { background: #64748b; }
+
+
+/* Preserve keyboard focus and reserve the scrollbar during navigation. */
+html { scrollbar-gutter: stable; }
+:where(a, button, input, textarea, select, [tabindex]):focus-visible {
+  outline: 3px solid #38bdf8;
+  outline-offset: 3px;
+}
+@media (prefers-reduced-motion: no-preference) {
+  @keyframes enter-view { from { opacity: .72; } to { opacity: 1; } }
+  main, [role="main"] { animation: enter-view 160ms ease-out; }
+}
+@media (max-width: 640px) {
+  input:not([type="checkbox"]):not([type="radio"]), textarea, select { font-size: 16px; }
+  main { min-width: 0; overflow-wrap: anywhere; }
+}
+
+.route-preview { margin: 3rem auto; width: min(92%, 68rem); padding: 1rem; }
+.route-preview div { display: grid; gap: 1rem; margin-top: 1rem;
+  grid-template-columns: repeat(auto-fit, minmax(min(14rem, 100%), 1fr)); }
+.route-preview i { background: currentColor; opacity: .12; border-radius: 1rem; min-height: 10rem; }
+@media (prefers-reduced-motion: no-preference) {
+  @keyframes preview-pulse { to { opacity: .21; } }
+  .route-preview i { animation: preview-pulse 1s ease-in-out infinite alternate; }
+}
