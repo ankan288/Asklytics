@@ -2,6 +2,7 @@
    Supports Gemini (primary) with Groq fallback on failure."""
 import json, logging, re
 import httpx
+from contextlib import contextmanager
 from app.services.circuit import Circuit
 
 _groq = Circuit()
@@ -143,6 +144,16 @@ def _call_groq(system: str, message: str) -> str:
     raise last_err or RuntimeError("All Groq models failed")
 
 
+@contextmanager
+def _gemini_attempt(model_name):
+    """Keep provider fallback outside the breaker so failures are recorded."""
+    try:
+        with _gemini.attempt():
+            yield
+    except Exception as exc:
+        logger.warning("Gemini %s unavailable (%s), trying next", model_name, type(exc).__name__)
+
+
 def _call_llm(system: str, message: str) -> str:
     """Call LLM with automatic fallback: Gemini -> Groq."""
     settings = get_settings()
@@ -150,22 +161,19 @@ def _call_llm(system: str, message: str) -> str:
     # Try Gemini first
     if settings.gemini_api_key:
         for model_name in ["gemini-3.5-flash-lite", "gemini-flash-latest", "gemini-2.0-flash-lite"]:
-            try:
+            with _gemini_attempt(model_name):
                 from google import genai
                 from google.genai import types
                 client = genai.Client(api_key=settings.gemini_api_key)
-                with _gemini.attempt():
-                    response = client.models.generate_content(
-                        model=model_name,
-                        contents=message,
-                        config=types.GenerateContentConfig(
-                            system_instruction=system,
-                            temperature=0.1,
-                        ),
-                    )
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=message,
+                    config=types.GenerateContentConfig(
+                        system_instruction=system,
+                        temperature=0.1,
+                    ),
+                )
                 return response.text
-            except Exception as e:
-                logger.warning(f"Gemini {model_name} failed, trying next: {e}")
 
     # Fallback to Groq (free)
     if settings.groq_api_key:
