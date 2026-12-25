@@ -3,6 +3,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from app.config import get_settings
+from app.database.connection import init_postgres_pool, close_postgres_pool
 from app.database.sample_db import seed_database
 from app.database.init_auth_tables import init_auth_tables
 from app.routers import session, query, upload, auth, conversation, admin
@@ -20,7 +21,12 @@ async def lifespan(app: FastAPI):
     seed_database(settings.db_path)
     init_auth_tables()
     logger.info("✅ All databases ready.")
-    yield
+    if settings.use_postgres:
+        init_postgres_pool()
+    try:
+        yield
+    finally:
+        close_postgres_pool()
 
 
 app = FastAPI(

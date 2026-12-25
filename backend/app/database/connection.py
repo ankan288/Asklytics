@@ -1,3 +1,4 @@
+from __future__ import annotations
 import sqlite3
 import os
 from typing import Optional, Union, Any
@@ -7,7 +8,7 @@ from contextlib import contextmanager
 try:
     import psycopg2
     import psycopg2.extras
-    from psycopg2.pool import SimpleConnectionPool
+    from psycopg2.pool import ThreadedConnectionPool
     POSTGRES_AVAILABLE = True
 except ImportError:
     POSTGRES_AVAILABLE = False
@@ -18,7 +19,7 @@ from app.config import get_settings
 _inmemory: dict[str, sqlite3.Connection] = {}
 
 # PostgreSQL connection pool for production
-_postgres_pool: Optional[SimpleConnectionPool] = None
+_postgres_pool: Optional[ThreadedConnectionPool] = None
 
 def init_postgres_pool():
     """Initialize PostgreSQL connection pool for production"""
@@ -29,7 +30,7 @@ def init_postgres_pool():
         return
 
     try:
-        _postgres_pool = SimpleConnectionPool(
+        _postgres_pool = ThreadedConnectionPool(
             1, 10,  # min=1, max=10 connections
             settings.postgres_url
         )
@@ -123,3 +124,10 @@ def execute_query(query: str, datasource_id: str = "default") -> list[dict]:
         cursor = conn.execute(query)
         columns = [description[0] for description in cursor.description]
         return [dict(zip(columns, row)) for row in cursor.fetchall()]
+
+
+def close_postgres_pool():
+    global _postgres_pool
+    if _postgres_pool is not None:
+        _postgres_pool.closeall()
+        _postgres_pool = None
