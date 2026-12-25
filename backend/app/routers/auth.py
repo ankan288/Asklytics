@@ -2,6 +2,7 @@
 Authentication router - Login, signup, token refresh endpoints.
 """
 import logging
+from starlette.concurrency import run_in_threadpool
 from fastapi import APIRouter, HTTPException, status, Request
 from app.models.auth_models import (
     SignUpRequest, LoginRequest, RefreshTokenRequest,
@@ -43,7 +44,7 @@ async def register(request: SignUpRequest):
 
     try:
         # Hash password
-        hashed_password = AuthService.hash_password(request.password)
+        hashed_password = await run_in_threadpool(AuthService.hash_password, request.password)
 
         # Create user
         user_id = user_service.create_user(request.email, hashed_password)
@@ -103,7 +104,7 @@ async def login(request: LoginRequest):
         user = user_service.get_user_by_email(request.email)
 
         # Verify user exists and password is correct
-        if not user or not AuthService.verify_password(request.password, user["hashed_password"]):
+        if not user or not await run_in_threadpool(AuthService.verify_password, request.password, user["hashed_password"]):
             logger.warning(f"Failed login attempt for: {request.email}")
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
@@ -117,6 +118,11 @@ async def login(request: LoginRequest):
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Account is inactive"
             )
+
+        if AuthService.needs_rehash(user["hashed_password"]):
+            replacement = await run_in_threadpool(AuthService.hash_password, request.password)
+            if not user_service.upgrade_password(user["user_id"], user["hashed_password"], replacement):
+                raise HTTPException(status_code=401, detail="Please sign in again")
 
         # Update last_login
         user_service.update_last_login(user["user_id"])

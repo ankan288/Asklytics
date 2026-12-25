@@ -7,13 +7,18 @@ This service handles JWT validation for API authentication.
 """
 import jwt
 import hashlib
-import secrets
+import hmac
+from argon2 import PasswordHasher, Type
+from argon2.exceptions import InvalidHashError, VerificationError
 import logging
 from datetime import datetime, timedelta, timezone
 from typing import Dict, Tuple, Optional
 from app.config import get_settings
 
 logger = logging.getLogger(__name__)
+
+
+_hasher = PasswordHasher(type=Type.ID, memory_cost=19456, time_cost=2, parallelism=1)
 
 
 class AuthService:
@@ -23,37 +28,26 @@ class AuthService:
 
     @staticmethod
     def hash_password(password: str) -> str:
-        """
-        Hash a password using SHA-256 with salt.
-
-        Args:
-            password: Plain text password
-
-        Returns:
-            Hashed password string (salt:hash format)
-        """
-        salt = secrets.token_hex(16)
-        hash_obj = hashlib.sha256((salt + password).encode())
-        return f"{salt}:{hash_obj.hexdigest()}"
+        return _hasher.hash(password)
 
     @staticmethod
     def verify_password(password: str, hashed_password: str) -> bool:
-        """
-        Verify a password against its hash.
-
-        Args:
-            password: Plain text password to verify
-            hashed_password: Stored hash (salt:hash format)
-
-        Returns:
-            True if password matches, False otherwise
-        """
-        try:
-            salt, stored_hash = hashed_password.split(":")
-            hash_obj = hashlib.sha256((salt + password).encode())
-            return hash_obj.hexdigest() == stored_hash
-        except (ValueError, AttributeError):
+        if not isinstance(hashed_password, str):
             return False
+        if hashed_password.startswith("$argon2id$"):
+            try:
+                return _hasher.verify(hashed_password, password)
+            except (InvalidHashError, VerificationError):
+                return False
+        # Compatibility only. A successful login replaces this record.
+        salt, _, digest = hashed_password.partition(":")
+        if len(salt) != 32 or len(digest) != 64 or not digest.isascii():
+            return False
+        return hmac.compare_digest(hashlib.sha256((salt + password).encode()).hexdigest(), digest)
+
+    @staticmethod
+    def needs_rehash(encoded: str) -> bool:
+        return not encoded.startswith("$argon2id$") or _hasher.check_needs_rehash(encoded)
 
     # ─── JWT Token Generation ──────────────────────────────────────────────
 

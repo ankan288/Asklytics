@@ -76,6 +76,18 @@ class UserService:
         finally:
             conn.close()
 
+    def upgrade_password(self, user_id: str, previous: str, replacement: str) -> bool:
+        conn = self._get_connection()
+        try:
+            with conn:
+                result = conn.execute(
+                    "UPDATE users SET hashed_password = ? WHERE user_id = ? AND hashed_password = ?",
+                    (replacement, user_id, previous),
+                )
+                return result.rowcount == 1
+        finally:
+            conn.close()
+
     def update_last_login(self, user_id: str) -> None:
         """Update user's last login timestamp."""
         conn = self._get_connection()
