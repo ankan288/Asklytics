@@ -17,3 +17,18 @@ class TestCircuit(unittest.TestCase):
                 self.fail()
         with breaker.attempt():
             pass
+
+
+    def test_open_gemini_falls_back_to_groq(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from app.services import gemini_service as service
+
+        breaker = Circuit(1, 60)
+        with self.assertRaises(ValueError), breaker.attempt():
+            raise ValueError()
+        settings = SimpleNamespace(gemini_api_key="test", groq_api_key="test")
+        with patch.object(service, "_gemini", breaker), \
+                patch.object(service, "get_settings", return_value=settings), \
+                patch.object(service, "_call_groq", return_value="fallback"):
+            self.assertEqual(service._call_llm("system", "message"), "fallback")
